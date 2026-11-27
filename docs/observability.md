@@ -116,7 +116,7 @@ export PROMETHEUS_CONFIG_FILE="$PWD/deploy/observability/prometheus.view.yml"
 docker compose -f deploy/compose.observability.yaml up -d prometheus grafana
 ```
 
-打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选该次运行的时间窗。看板包含 HTTP 速率/错误率/P95、连接池利用率与等待、PostgreSQL 事务/锁等待/缓存/临时文件/检查点、Go 资源（goroutine、堆使用量、GC 次数速率与平均暂停、进程 CPU 速率、常驻内存），以及 `up`/`pg_up` 抓取状态。
+打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选**某一轮 `load200` 的 300 秒测量窗口**（“整轮 P95”面板按所选范围计算）。选整次运行的时间窗会把升载、降载和轮间间隙一起算进去，不能用于单轮验收。看板包含 HTTP 速率/错误率/P95、连接池利用率与等待、PostgreSQL 事务/锁等待/缓存/临时文件/检查点、Go 资源（goroutine、堆使用量、GC 次数速率与平均暂停、进程 CPU 速率、常驻内存），以及 `up`/`pg_up` 抓取状态。
 
 **资源指标查询**
 
@@ -143,14 +143,19 @@ python3 tests/benchmark/verify_grafana.py --timeout 90
 
 ## 7. 导出查询结果
 
+逐轮验收时按轮导出（`--round` 只取该轮 `load200` 的 300 秒窗口）：
+
 ```bash
-python3 tests/benchmark/export_metrics.py \
-  --run-dir "$RUN_DIR" \
-  --prometheus http://127.0.0.1:9090 \
-  --out "$RUN_DIR/metrics-export"
+for r in 1 2 3 4 5; do
+  python3 tests/benchmark/export_metrics.py \
+    --run-dir "$RUN_DIR" \
+    --prometheus http://127.0.0.1:9090 \
+    --round "$r" \
+    --out "$RUN_DIR/metrics-export/round-$r"
+done
 ```
 
-整体时间窗取所有 `load200` 阶段的最早开始到最晚结束；整轮 P95 的 `$__range` 会替换为该窗口秒数。每个契约查询写一份 CSV（`metric,labels,timestamp,value`），并写 `queries.json` 记录时间窗、PromQL 和样本数。
+不传 `--round` 时导出全运行窗口（最早 `load200` 开始到最晚结束），其中包含升载、降载和轮间间隙；该窗口的整轮 P95 不能直接用于单轮验收。每个契约查询写一份 CSV（`metric,labels,timestamp,value`），并写 `queries.json` 记录窗口、PromQL 和样本数。
 
 退出码：`0` 成功；`2` 参数、summary 或 IO 错误（输出目录已存在且非空会拒绝）；`4` Prometheus 不可达或查询失败（整体不落地）。
 

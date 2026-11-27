@@ -656,6 +656,103 @@ class StageLogicTest(unittest.TestCase):
         self.assertFalse(record["fatal"])
         self.assertIn("no HTTP responses received", record["incomplete_reasons"])
 
+    def test_rampup_uses_integral_target_and_tolerance(self):
+        runner = self.make_runner(metrics(
+            http_reqs=2500, iterations=2500, started=2500,
+            business_passes=2500, response_passes=2500,
+        ))
+        record = runner.stage_record(
+            "rampup", 200, 20, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=50,
+        )
+        self.assertTrue(record["complete"])
+        self.assertEqual(record["executor"], "ramping-arrival-rate")
+        self.assertEqual(record["start_rate"], 50)
+        self.assertEqual(record["target_iterations"], 2500)
+        self.assertEqual(record["target_tolerance"], 50)
+        self.assertEqual(record["target_check"], "ramp_tolerance")
+        self.assertAlmostEqual(record["expected_iterations"], 2500.0, places=6)
+        self.assertTrue(record["target_met"])
+
+    def test_rampdown_counts_without_drops_and_errors_fail_round(self):
+        clean = self.make_runner(metrics(
+            http_reqs=3000, iterations=3000, started=3000,
+            business_passes=3000, response_passes=3000,
+        ))
+        record = clean.stage_record(
+            "rampdown", 0, 30, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=200,
+        )
+        self.assertTrue(record["complete"])
+        self.assertEqual(record["target_iterations"], 3000)
+        self.assertEqual(record["target_tolerance"], 60)
+
+        failing = self.make_runner(metrics(
+            http_reqs=2999, iterations=3000, started=3000, dropped=0,
+            business_passes=2999, response_passes=2999, timeouts=1,
+        ))
+        record = failing.stage_record(
+            "rampdown", 0, 30, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=200,
+        )
+        self.assertFalse(record["complete"])
+        self.assertIn("timeouts 1", "; ".join(record["incomplete_reasons"]))
+
+    def test_ramp_outside_tolerance_is_incomplete(self):
+        runner = self.make_runner(metrics(
+            http_reqs=2400, iterations=2400, started=2400,
+            business_passes=2400, response_passes=2400,
+        ))
+        record = runner.stage_record(
+            "rampup", 200, 20, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=50,
+        )
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["target_met"])
+        self.assertIn(
+            "outside ±50 of expected 2500",
+            "; ".join(record["incomplete_reasons"]),
+        )
+
+    def test_stage_markers_cover_both_ramps(self):
+        runner = Runner.__new__(Runner)
+        runner.target_rate = 200
+        runner.profile = "200"
+        runner.stage_records = []
+        record = {"stages": []}
+        runner.ensure_stage_markers(record, ["interrupted"])
+        names = [stage["stage"] for stage in record["stages"]]
+        self.assertEqual(
+            names, ["smoke", "warmup", "rampup", "load200", "rampdown"]
+        )
+        by_name = {stage["stage"]: stage for stage in record["stages"]}
+        self.assertEqual(by_name["rampup"]["executor"], "ramping-arrival-rate")
+        self.assertEqual(by_name["rampup"]["start_rate"], 50)
+        self.assertEqual(by_name["rampup"]["duration_s"],
+                         run_payment_create.RAMPUP_DURATION_S)
+        self.assertEqual(by_name["load200"]["duration_s"],
+                         run_payment_create.LOAD_DURATION_S)
+        self.assertEqual(by_name["rampdown"]["start_rate"], 200)
+        self.assertEqual(by_name["rampdown"]["target_rps"], 0)
+        self.assertEqual(by_name["rampdown"]["duration_s"],
+                         run_payment_create.RAMPDOWN_DURATION_S)
+
+    def test_protocol_constants_and_300s_target(self):
+        self.assertEqual(run_payment_create.LOAD_DURATION_S, 300)
+        self.assertEqual(run_payment_create.RAMPUP_DURATION_S, 20)
+        self.assertEqual(run_payment_create.RAMPDOWN_DURATION_S, 30)
+        self.assertEqual(run_payment_create.RAMPUP_START_RATE, 50)
+        self.assertEqual(run_payment_create.TARGET_RATE, 200)
+
+        runner = self.make_runner(metrics(
+            http_reqs=60000, iterations=60000, started=60000,
+            business_passes=60000, response_passes=60000,
+        ))
+        record = runner.stage_record("load200", 200, 300, "P", 128, 128)
+        self.assertTrue(record["complete"])
+        self.assertEqual(record["target_iterations"], 60000)
+        self.assertAlmostEqual(record["actual_http_rate"], 200.0, places=6)
+
 
 class InterruptRecordTest(unittest.TestCase):
     def test_system_exit_finalizes_and_saves_round(self):

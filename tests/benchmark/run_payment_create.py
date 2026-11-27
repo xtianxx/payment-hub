@@ -7,12 +7,14 @@ Fixed CLI:
     [--artifacts-dir <outside-repo directory>]
 
 The run is fixed at five sequential rounds, each with a fresh Compose project,
-database, volume and host ports. Each round runs a 2 RPS x 5 s smoke stage, then
-a 50 RPS x 20 s warmup on the real payment path, then the measured
-200 RPS x 120 s stage with 128 pre-allocated/max VUs. Warmup must pass before
-the measured stage starts. No stage is retried. The runner never downloads k6
-or images, never uses the host 5432 port, and never removes a dedicated
-PostgreSQL volume. Evidence is written outside the repository.
+database, volume and host ports. Each round runs a 2 RPS x 5 s smoke stage, a
+50 RPS x 20 s warmup on the real payment path, a 20 s ramp from 50 to 200 RPS,
+the measured 200 RPS x 300 s stage with 128 pre-allocated/max VUs, and a 30 s
+ramp from 200 to 0 RPS. Warmup and the up-ramp must pass before the measured
+stage starts; errors during the down-ramp fail the round. No stage is retried.
+The runner never downloads k6 or images, never uses the host 5432 port, and
+never removes a dedicated PostgreSQL volume. Evidence is written outside the
+repository.
 
 The application is built from the current worktree with the explicit
 `paymenthub_benchmark` build tag, which pins pgxpool MaxConns=16 and emits one
@@ -107,7 +109,12 @@ SMOKE_RATE = 2
 SMOKE_DURATION_S = 5
 WARMUP_RATE = 50
 WARMUP_DURATION_S = 20
-LOAD_DURATION_S = 120
+RAMPUP_DURATION_S = 20
+RAMPUP_START_RATE = WARMUP_RATE
+LOAD_DURATION_S = 300
+RAMPDOWN_DURATION_S = 30
+RAMP_TOLERANCE_RATIO = 0.02
+RAMP_MIN_TOLERANCE = 10
 MAX_VUS = 128
 SMOKE_PRE_VUS = 4
 SMOKE_MAX_VUS = 8
@@ -1248,7 +1255,17 @@ class Runner:
         env.pop("K6_NO_COLOR", None)
         return env
 
-    def run_k6(self, stage, rate, duration_s, prefix, pre_vus, max_vus):
+    def run_k6(
+        self,
+        stage,
+        rate,
+        duration_s,
+        prefix,
+        pre_vus,
+        max_vus,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         summary_rel = f"results/{stage}-summary.json"
         summary_abs = self.run_dir / summary_rel
         if summary_abs.exists():
@@ -1257,6 +1274,8 @@ class Runner:
             "taskset", "-c", K6_CPUS,
             str(self.k6_path), "run", "--quiet", "--no-color", "--no-usage-report",
             "-e", f"STAGE={stage}",
+            "-e", f"EXECUTOR={executor}",
+            "-e", f"START_RATE={rate if start_rate is None else start_rate}",
             "-e", f"RATE={rate}",
             "-e", f"DURATION={duration_s}s",
             "-e", f"BASE_URL=http://127.0.0.1:{self.app_port}",
@@ -1485,16 +1504,37 @@ class Runner:
     def metric_values(data, name):
         return data.get("metrics", {}).get(name, {}).get("values", {})
 
-    def stage_record(self, stage, rate, duration_s, prefix, pre_vus, max_vus):
+    def stage_record(
+        self,
+        stage,
+        rate,
+        duration_s,
+        prefix,
+        pre_vus,
+        max_vus,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         started_stages = getattr(self, "started_stages", None)
         if started_stages is None:
             started_stages = set()
             self.started_stages = started_stages
         started_stages.add(stage)
         k6_exit, data, summary_path, observation = self.run_k6(
-            stage, rate, duration_s, prefix, pre_vus, max_vus
+            stage, rate, duration_s, prefix, pre_vus, max_vus,
+            executor=executor, start_rate=start_rate,
         )
-        target_iterations = int(rate * duration_s)
+        ramping = executor == "ramping-arrival-rate"
+        if ramping:
+            expected_rate = ((start_rate or 0) + rate) / 2.0
+        else:
+            expected_rate = rate
+        expected_iterations = expected_rate * duration_s
+        target_iterations = int(round(expected_iterations))
+        target_tolerance = (
+            max(RAMP_MIN_TOLERANCE, int(round(expected_iterations * RAMP_TOLERANCE_RATIO)))
+            if ramping else 0
+        )
         cpu = observation.get("cpu", {})
         iterations_semantics = (
             "k6 summary `iterations` is completed iterations; "
@@ -1507,7 +1547,11 @@ class Runner:
             )
             return {
                 "stage": stage,
+                "executor": executor,
+                "start_rate": start_rate,
                 "target_rps": rate,
+                "expected_iterations": round(expected_iterations, 6),
+                "target_tolerance": target_tolerance,
                 "duration_s": duration_s,
                 "target_iterations": target_iterations,
                 "order_prefix": prefix,
@@ -1688,6 +1732,13 @@ class Runner:
                 started_iterations in allowed_targets
                 and completed_iterations in allowed_targets
             )
+        elif ramping:
+            target_check = "ramp_tolerance"
+            allowed_targets = None
+            target_met = (
+                abs(started_iterations - target_iterations) <= target_tolerance
+                and abs(completed_iterations - target_iterations) <= target_tolerance
+            )
         else:
             target_check = "at_least_target"
             allowed_targets = None
@@ -1759,17 +1810,22 @@ class Runner:
                     f"smoke started/completed {started_iterations}/{iterations} "
                     f"outside {sorted(allowed_targets)} tolerance"
                 )
+            elif ramping:
+                reasons.append(
+                    f"{stage} started/completed {started_iterations}/{iterations} "
+                    f"outside ±{target_tolerance} of expected {target_iterations}"
+                )
             else:
                 reasons.append(
                     f"started/completed {started_iterations}/{iterations} "
                     f"below target {target_iterations}"
                 )
-        if target_overshoot > 1:
+        if not ramping and target_overshoot > 1:
             reasons.append(
                 f"started_iterations {started_iterations} exceeds target "
                 f"{target_iterations} by {target_overshoot} (>1)"
             )
-        if completed_iterations > target_iterations + 1:
+        if not ramping and completed_iterations > target_iterations + 1:
             reasons.append(
                 f"completed_iterations {completed_iterations} exceeds target "
                 f"{target_iterations} by more than 1"
@@ -1835,6 +1891,11 @@ class Runner:
                     "over-target iterations are recorded explicitly, not normalized; "
                     "the runner does not assume a fixed boundary overshoot"
                 )
+        elif ramping and target_overshoot != 0:
+            target_overshoot_note = (
+                "ramp iteration count is within the allowed tolerance; the signed "
+                "delta is recorded explicitly and is not normalized"
+            )
         if dropped_state == "absent_accepted_not_reported":
             dropped_source = "k6_v2.4.0_summary_absent_no_samples"
             dropped_note = (
@@ -1863,7 +1924,11 @@ class Runner:
             dropped_note = "explicit positive dropped_iterations count; rejected."
         return {
             "stage": stage,
+            "executor": executor,
+            "start_rate": start_rate,
             "target_rps": rate,
+            "expected_iterations": round(expected_iterations, 6),
+            "target_tolerance": target_tolerance,
             "duration_s": duration_s,
             "target_iterations": target_iterations,
             "order_prefix": prefix,
@@ -1940,7 +2005,9 @@ class Runner:
         self.order_base = f"R{index}K{self.base_run_id}"
         self.smoke_prefix = f"{self.order_base}SMK"
         self.warmup_prefix = f"{self.order_base}W50"
+        self.rampup_prefix = f"{self.order_base}RUP"
         self.load_prefix = f"{self.order_base}L{self.profile}"
+        self.rampdown_prefix = f"{self.order_base}RDN"
         self.compose_started = False
         self.app_proc = None
         self.volume = None
@@ -1972,9 +2039,19 @@ class Runner:
             "stages": [],
         }
 
-    def not_run_stage(self, stage, rate, duration_s, reason):
+    def not_run_stage(
+        self,
+        stage,
+        rate,
+        duration_s,
+        reason,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         return {
             "stage": stage,
+            "executor": executor,
+            "start_rate": start_rate,
             "target_rps": rate,
             "duration_s": duration_s,
             "not_run": True,
@@ -2044,14 +2121,19 @@ class Runner:
         existing = {stage.get("stage") for stage in record.get("stages", [])}
         started_stages = getattr(self, "started_stages", set())
         stages = [
-            ("smoke", SMOKE_RATE, SMOKE_DURATION_S),
-            ("warmup", WARMUP_RATE, WARMUP_DURATION_S),
-            (f"load{self.profile}", self.target_rate, LOAD_DURATION_S),
+            ("smoke", SMOKE_RATE, SMOKE_DURATION_S, "constant-arrival-rate", None),
+            ("warmup", WARMUP_RATE, WARMUP_DURATION_S, "constant-arrival-rate", None),
+            ("rampup", self.target_rate, RAMPUP_DURATION_S, "ramping-arrival-rate", RAMPUP_START_RATE),
+            (f"load{self.profile}", self.target_rate, LOAD_DURATION_S, "constant-arrival-rate", None),
+            ("rampdown", 0, RAMPDOWN_DURATION_S, "ramping-arrival-rate", self.target_rate),
         ]
-        for name, rate, duration_s in stages:
+        for name, rate, duration_s, executor, start_rate in stages:
             if name in existing:
                 continue
-            marker = self.not_run_stage(name, rate, duration_s, reason_text)
+            marker = self.not_run_stage(
+                name, rate, duration_s, reason_text,
+                executor=executor, start_rate=start_rate,
+            )
             if name in started_stages:
                 marker["not_run"] = False
                 marker["status"] = "failed"
@@ -2070,30 +2152,46 @@ class Runner:
             self.start_compose()
             self.start_app()
             record["pool_config"] = self.pool_config
+
+            def append_stage(stage):
+                record["stages"].append(stage)
+                self.stage_records.append(stage)
+                self.print_stage(stage)
+
+            def mark_not_run(name, rate, duration_s, reason, executor="constant-arrival-rate", start_rate=None):
+                record["stages"].append(
+                    self.not_run_stage(
+                        name, rate, duration_s, reason,
+                        executor=executor, start_rate=start_rate,
+                    )
+                )
+                self.stage_records.append(record["stages"][-1])
+
             record["cpu_pre_smoke"] = self.verify_round_cpus()
             smoke = self.stage_record(
                 "smoke", SMOKE_RATE, SMOKE_DURATION_S, self.smoke_prefix,
                 SMOKE_PRE_VUS, SMOKE_MAX_VUS,
             )
-            record["stages"].append(smoke)
-            self.stage_records.append(smoke)
-            self.print_stage(smoke)
+            append_stage(smoke)
             if not smoke.get("complete"):
-                warmup = self.not_run_stage(
-                    "warmup", WARMUP_RATE, WARMUP_DURATION_S,
-                    "smoke did not pass; warmup not started",
+                reason = "smoke did not pass; warmup not started"
+                mark_not_run("warmup", WARMUP_RATE, WARMUP_DURATION_S, reason)
+                mark_not_run(
+                    "rampup", self.target_rate, RAMPUP_DURATION_S,
+                    "smoke did not pass; rampup not started",
+                    executor="ramping-arrival-rate", start_rate=RAMPUP_START_RATE,
                 )
-                record["stages"].append(warmup)
-                self.stage_records.append(warmup)
-                load_name = f"load{self.profile}"
-                load_stage = self.not_run_stage(
-                    load_name, self.target_rate, LOAD_DURATION_S,
+                mark_not_run(
+                    f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
                     "smoke did not pass; load not started",
                 )
-                record["stages"].append(load_stage)
-                self.stage_records.append(load_stage)
+                mark_not_run(
+                    "rampdown", 0, RAMPDOWN_DURATION_S,
+                    "smoke did not pass; rampdown not started",
+                    executor="ramping-arrival-rate", start_rate=self.target_rate,
+                )
                 measurement_reasons.append(
-                    "smoke did not pass; warmup and load not started"
+                    "smoke did not pass; warmup, rampup, load and rampdown not started"
                 )
             else:
                 record["cpu_pre_warmup"] = self.verify_round_cpus()
@@ -2101,34 +2199,72 @@ class Runner:
                     "warmup", WARMUP_RATE, WARMUP_DURATION_S,
                     self.warmup_prefix, WARMUP_PRE_VUS, WARMUP_MAX_VUS,
                 )
-                record["stages"].append(warmup)
-                self.stage_records.append(warmup)
-                self.print_stage(warmup)
+                append_stage(warmup)
                 if not warmup.get("complete"):
-                    load_name = f"load{self.profile}"
-                    load_stage = self.not_run_stage(
-                        load_name, self.target_rate, LOAD_DURATION_S,
+                    mark_not_run(
+                        "rampup", self.target_rate, RAMPUP_DURATION_S,
+                        "warmup did not pass; rampup not started",
+                        executor="ramping-arrival-rate", start_rate=RAMPUP_START_RATE,
+                    )
+                    mark_not_run(
+                        f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
                         "warmup did not pass; load not started",
                     )
-                    record["stages"].append(load_stage)
-                    self.stage_records.append(load_stage)
+                    mark_not_run(
+                        "rampdown", 0, RAMPDOWN_DURATION_S,
+                        "warmup did not pass; rampdown not started",
+                        executor="ramping-arrival-rate", start_rate=self.target_rate,
+                    )
                     measurement_reasons.append(
-                        "warmup did not pass; load not started"
+                        "warmup did not pass; rampup, load and rampdown not started"
                     )
                 else:
-                    record["cpu_pre_load"] = self.verify_round_cpus()
-                    load_stage = self.stage_record(
-                        f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
-                        self.load_prefix, MAX_VUS, MAX_VUS,
+                    record["cpu_pre_rampup"] = self.verify_round_cpus()
+                    rampup = self.stage_record(
+                        "rampup", self.target_rate, RAMPUP_DURATION_S,
+                        self.rampup_prefix, MAX_VUS, MAX_VUS,
+                        executor="ramping-arrival-rate",
+                        start_rate=RAMPUP_START_RATE,
                     )
-                    record["stages"].append(load_stage)
-                    self.stage_records.append(load_stage)
-                    self.print_stage(load_stage)
-                    if not load_stage.get("complete"):
-                        measurement_reasons.append(
-                            "load stage incomplete: "
-                            + "; ".join(load_stage.get("incomplete_reasons", []))
+                    append_stage(rampup)
+                    if not rampup.get("complete"):
+                        mark_not_run(
+                            f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
+                            "rampup did not pass; load not started",
                         )
+                        mark_not_run(
+                            "rampdown", 0, RAMPDOWN_DURATION_S,
+                            "rampup did not pass; rampdown not started",
+                            executor="ramping-arrival-rate", start_rate=self.target_rate,
+                        )
+                        measurement_reasons.append(
+                            "rampup did not pass; load and rampdown not started"
+                        )
+                    else:
+                        record["cpu_pre_load"] = self.verify_round_cpus()
+                        load_stage = self.stage_record(
+                            f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
+                            self.load_prefix, MAX_VUS, MAX_VUS,
+                        )
+                        append_stage(load_stage)
+                        if not load_stage.get("complete"):
+                            measurement_reasons.append(
+                                "load stage incomplete: "
+                                + "; ".join(load_stage.get("incomplete_reasons", []))
+                            )
+                        record["cpu_pre_rampdown"] = self.verify_round_cpus()
+                        rampdown = self.stage_record(
+                            "rampdown", 0, RAMPDOWN_DURATION_S,
+                            self.rampdown_prefix, MAX_VUS, MAX_VUS,
+                            executor="ramping-arrival-rate",
+                            start_rate=self.target_rate,
+                        )
+                        append_stage(rampdown)
+                        if not rampdown.get("complete"):
+                            measurement_reasons.append(
+                                "rampdown stage incomplete: "
+                                + "; ".join(rampdown.get("incomplete_reasons", []))
+                            )
         except (RunError, PreconditionError, OSError, CpuPlanError) as exc:
             # Safety/environment failure: stop the sequence, preserve volumes.
             fatal_reasons.append(f"{type(exc).__name__}: {exc}")
@@ -2138,6 +2274,12 @@ class Runner:
             interrupt_exit = exc.code if isinstance(exc.code, int) and exc.code else 1
             fatal_reasons.append("interrupted by signal")
             record["interrupted"] = True
+        except Exception as exc:
+            # Keep the round and its completed stage records instead of letting
+            # the outer fallback replace them with an empty stage list.
+            fatal_reasons.append(
+                f"unexpected {type(exc).__name__}: {exc}"
+            )
         finally:
             self.ensure_stage_markers(
                 record, fatal_reasons or measurement_reasons
@@ -2153,7 +2295,9 @@ class Runner:
                 )
             load_records = [
                 stage for stage in record["stages"]
-                if stage.get("stage", "").startswith("load") and not stage.get("not_run")
+                if stage.get("stage", "").startswith("load")
+                and not stage.get("not_run")
+                and stage.get("k6_cpu")
             ]
             if load_records:
                 load_record = load_records[0]
@@ -2334,6 +2478,28 @@ class Runner:
                     "separate_prefix": True,
                     "real_payment_path": True,
                     "requires_success_before_measurement": True,
+                },
+                "rampup": {
+                    "start_rps": RAMPUP_START_RATE,
+                    "target_rps": self.target_rate,
+                    "duration_s": RAMPUP_DURATION_S,
+                    "executor": "ramping-arrival-rate",
+                    "pre_vus": MAX_VUS,
+                    "max_vus": MAX_VUS,
+                    "tolerance_ratio": RAMP_TOLERANCE_RATIO,
+                    "separate_prefix": True,
+                    "requires_success_before_measurement": True,
+                },
+                "rampdown": {
+                    "start_rps": self.target_rate,
+                    "target_rps": 0,
+                    "duration_s": RAMPDOWN_DURATION_S,
+                    "executor": "ramping-arrival-rate",
+                    "pre_vus": MAX_VUS,
+                    "max_vus": MAX_VUS,
+                    "tolerance_ratio": RAMP_TOLERANCE_RATIO,
+                    "separate_prefix": True,
+                    "errors_fail_round": True,
                 },
                 "rounds": self.rounds,
                 "fresh_database_each_round": True,

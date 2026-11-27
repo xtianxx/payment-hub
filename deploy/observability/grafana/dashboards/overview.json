@@ -233,7 +233,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "整轮 P95 在所选时间范围结束时刻以 instant 查询显示；使用 $__range 对直方图桶做 increase，用于与 k6 P95 对照；差异容差为 ±3ms 或 ±20%（取较大者）。",
+      "description": "整轮 P95 在所选时间范围结束时刻以 instant 查询显示；使用 $__range 对直方图桶做 increase，用于与 k6 P95 对照；差异容差为 ±3ms 或 ±20%（取较大者）。这里“整轮”指单个测量轮的 300 秒窗口：请把时间范围选为该轮 load200 窗口，不要选整次运行窗口，否则会混入升载、降载和轮间间隙。",
       "fieldConfig": {
         "defaults": {
           "min": 0,

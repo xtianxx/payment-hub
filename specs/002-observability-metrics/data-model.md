@@ -15,7 +15,7 @@
 
 ### 测量轮（Round）
 
-- 一次完整运行包含 5 个测量轮；每轮依次执行冒烟、预热和 200 RPS × 120 秒测量。
+- 一次完整运行包含 5 个测量轮；每轮依次执行冒烟、50 RPS 预热、20 秒升载（50→200）、200 RPS × 300 秒测量和 30 秒降载（200→0）。
 - 每轮使用独立的 Compose 项目、数据库和卷；指标数据不按轮次切分文件。
 - 每轮的测量阶段记录 `k6_started_epoch` 和 `k6_finished_epoch`，指标证据用这 5 个阶段窗口，而不是整次运行的起止时间。
 - 冒烟、预热和轮间切换不计入证据窗口，避免把应用停止、数据库重建误判为抓取失败。
@@ -44,7 +44,7 @@
       "round_id": "a1b2c3d4e5f6r1",
       "window": {
         "start_utc": "2026-11-26T09:00:05Z",
-        "end_utc": "2026-11-26T09:02:05Z"
+        "end_utc": "2026-11-26T09:05:05Z"
       },
       "targets": {
         "payment-hub": "up",
@@ -52,10 +52,10 @@
         "pg_up": "up"
       },
       "scrapes": {
-        "expected": 23,
-        "observed": 23,
-        "up_1": 23,
-        "pg_up_1": 23
+        "expected": 59,
+        "observed": 60,
+        "up_1": 60,
+        "pg_up_1": 60
       },
       "required_series": {
         "payment_hub_http_requests_total": "present",

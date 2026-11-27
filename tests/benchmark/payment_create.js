@@ -6,6 +6,8 @@ import { Counter, Rate } from 'k6/metrics';
 const STAGE = __ENV.STAGE || 'smoke';
 const RATE = Number(__ENV.RATE || '2');
 const DURATION = __ENV.DURATION || '5s';
+const EXECUTOR = __ENV.EXECUTOR || 'constant-arrival-rate';
+const START_RATE = Number(__ENV.START_RATE || '0');
 const BASE_URL = __ENV.BASE_URL || '';
 const API_KEY = __ENV.PERF_API_KEY || '';
 const ORDER_PREFIX = __ENV.ORDER_PREFIX || '';
@@ -24,9 +26,17 @@ const status5xx = new Counter('payment_status_5xx');
 const status4xx = new Counter('payment_status_4xx');
 const statusOther = new Counter('payment_status_other');
 
-export const options = {
-  scenarios: {
-    [STAGE]: {
+const scenario = EXECUTOR === 'ramping-arrival-rate'
+  ? {
+      executor: 'ramping-arrival-rate',
+      startRate: START_RATE,
+      timeUnit: '1s',
+      stages: [{ target: RATE, duration: DURATION }],
+      preAllocatedVUs: PRE_VUS,
+      maxVUs: MAX_VUS,
+      gracefulStop: '10s',
+    }
+  : {
       executor: 'constant-arrival-rate',
       rate: RATE,
       timeUnit: '1s',
@@ -34,7 +44,11 @@ export const options = {
       preAllocatedVUs: PRE_VUS,
       maxVUs: MAX_VUS,
       gracefulStop: '10s',
-    },
+    };
+
+export const options = {
+  scenarios: {
+    [STAGE]: scenario,
   },
   // Correctness guard only, not an SLO. Transport coverage is separate.
   thresholds: {
@@ -58,13 +72,30 @@ export function setup() {
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(STAGE)) {
     throw new Error('STAGE must be 1..32 [A-Za-z0-9_-]');
   }
-  if (!(RATE > 0 && RATE <= 400)) {
-    throw new Error('RATE must be in (0, 400]');
+  if (EXECUTOR === 'ramping-arrival-rate') {
+    if (!(START_RATE >= 0 && START_RATE <= 400)) {
+      throw new Error('START_RATE must be in [0, 400]');
+    }
+    if (!(RATE >= 0 && RATE <= 400)) {
+      throw new Error('RATE must be in [0, 400] for ramping stages');
+    }
+    if (START_RATE === RATE) {
+      throw new Error('ramping stage requires START_RATE != RATE');
+    }
+  } else if (EXECUTOR === 'constant-arrival-rate') {
+    if (!(RATE > 0 && RATE <= 400)) {
+      throw new Error('RATE must be in (0, 400]');
+    }
+  } else {
+    throw new Error('EXECUTOR must be constant-arrival-rate or ramping-arrival-rate');
   }
   if (!(PRE_VUS > 0 && MAX_VUS >= PRE_VUS && MAX_VUS <= 128)) {
     throw new Error('VUs must satisfy 0 < PRE_VUS <= MAX_VUS <= 128');
   }
-  console.log(`stage=${STAGE} rate=${RATE}/s duration=${DURATION} maxVUs=${MAX_VUS} prefix=${ORDER_PREFIX}`);
+  console.log(
+    `stage=${STAGE} executor=${EXECUTOR} start=${START_RATE}/s rate=${RATE}/s ` +
+    `duration=${DURATION} maxVUs=${MAX_VUS} prefix=${ORDER_PREFIX}`,
+  );
 }
 
 export default function () {

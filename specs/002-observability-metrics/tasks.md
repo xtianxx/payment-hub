@@ -248,3 +248,9 @@ T038 [P] [US4] 看板 JSON 测试
 
 - [x] T050 在 `deploy/observability/grafana/dashboards/overview.json` 增加“Go 资源”行及 goroutine 数、堆使用量、GC 次数速率与平均暂停、进程 CPU 速率、常驻内存面板，并更新 `tests/benchmark/test_dashboard_json.py`，把该行与 Go 指标查询纳入断言，确保预置看板覆盖接口、Go 资源、连接池、PostgreSQL 四类 per US4/AC2、SC-001（partial）
 - [x] T051 在 `specs/002-observability-metrics/contracts/metrics.md` 的查询契约和 `docs/observability.md` 的回看说明中补充 goroutine、堆、进程 CPU、常驻内存的可执行查询（使用 `$__rate_interval` 的看板口径与 `[1m]` 的文档口径），使观察者按文档即可完成 US2/AC1 的资源观察 per US2/AC1、FR-013（partial）
+
+## Phase 9: 基准协议修订（300 秒测量 + 平滑升降载）
+
+- [x] T052 按 FR-034 把测量改为 200 RPS × 300 秒，在预热后增加 20 秒 50→200 RPS 升载、测量后增加 30 秒 200→0 RPS 降载；降载出现超时/传输/HTTP/业务错误即该轮不合格；同步 k6 executor、runner 判定、summary、spec/plan/data-model/文档和回归测试。
+- [x] T053 为逐轮验收给 `export_metrics.py` 增加 `--round`，只取该轮 `load200` 300 秒窗口；契约、回看文档和看板说明改为“整轮=单轮 300 秒窗口”，并补 300 秒 expected、ramp 排除和逐轮导出测试。
+- [ ] T054 在安静宿主上完整执行一次新协议 5 轮，确认每轮 60,000 笔、降载无错误、指标证据 complete，并记录结果与未验证边界。
