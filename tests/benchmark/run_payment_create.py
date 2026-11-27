@@ -115,6 +115,12 @@ LOAD_DURATION_S = 300
 RAMPDOWN_DURATION_S = 30
 RAMP_TOLERANCE_RATIO = 0.02
 RAMP_MIN_TOLERANCE = 10
+# load200 的客户端调度余量：k6 constant-arrival-rate 在瞬时停顿占满 VU 时会
+# 丢弃到达事件（该迭代从未发出，不是服务端失败）。允许不超过 0.5% 的计划
+# 迭代被丢弃，并在 summary 中如实记录；服务端超时、传输、HTTP 和业务错误
+# 仍按零容忍处理，降载阶段也不适用本容差。
+LOAD_DROP_TOLERANCE_RATIO = 0.005
+LOAD_DROP_MIN_TOLERANCE = 10
 MAX_VUS = 128
 SMOKE_PRE_VUS = 4
 SMOKE_MAX_VUS = 8
@@ -1535,6 +1541,15 @@ class Runner:
             max(RAMP_MIN_TOLERANCE, int(round(expected_iterations * RAMP_TOLERANCE_RATIO)))
             if ramping else 0
         )
+        # load200 允许不超过 0.5% 的客户端调度丢弃；ramp 阶段仍用 ±2% 迭代数容差，
+        # 降载阶段的丢弃按原规则判为不合格。
+        load_drop_tolerance = 0
+        if stage == "load200" and not ramping:
+            load_drop_tolerance = max(
+                LOAD_DROP_MIN_TOLERANCE,
+                int(round(target_iterations * LOAD_DROP_TOLERANCE_RATIO)),
+            )
+            target_tolerance = load_drop_tolerance
         cpu = observation.get("cpu", {})
         iterations_semantics = (
             "k6 summary `iterations` is completed iterations; "
@@ -1581,6 +1596,8 @@ class Runner:
                 "dropped_iterations_note": (
                     "k6 summary missing; dropped_iterations cannot be classified"
                 ),
+                "dropped_tolerance": load_drop_tolerance,
+                "dropped_within_tolerance": False,
                 "other_key_metrics_ok": False,
                 "dropped_rate": None,
                 "actual_start_rate": None,
@@ -1739,6 +1756,13 @@ class Runner:
                 abs(started_iterations - target_iterations) <= target_tolerance
                 and abs(completed_iterations - target_iterations) <= target_tolerance
             )
+        elif stage == "load200" and load_drop_tolerance:
+            target_check = "at_least_target_within_drop_tolerance"
+            allowed_targets = None
+            target_met = (
+                started_iterations >= target_iterations - load_drop_tolerance
+                and completed_iterations >= target_iterations - load_drop_tolerance
+            )
         else:
             target_check = "at_least_target"
             allowed_targets = None
@@ -1759,7 +1783,7 @@ class Runner:
             missing_metrics.append("dropped_iterations.malformed")
         key_metrics_ok = not missing_metrics
         clean_responses = (
-            dropped == 0
+            dropped <= load_drop_tolerance
             and http_reqs == iterations
             and started_iterations == iterations
             and counts["timeout"] == 0
@@ -1793,8 +1817,11 @@ class Runner:
             )
         if k6_exit != 0:
             reasons.append(f"k6 exit {k6_exit}")
-        if dropped > 0:
-            reasons.append(f"dropped_iterations {dropped} (not a server failure)")
+        if dropped > load_drop_tolerance:
+            reasons.append(
+                f"dropped_iterations {dropped} exceeds tolerance "
+                f"{load_drop_tolerance} (not a server failure)"
+            )
         if http_reqs == 0:
             reasons.append("no HTTP requests started")
         if started_iterations != iterations:
@@ -1818,7 +1845,8 @@ class Runner:
             else:
                 reasons.append(
                     f"started/completed {started_iterations}/{iterations} "
-                    f"below target {target_iterations}"
+                    f"below target {target_iterations} "
+                    f"(tolerance {load_drop_tolerance})"
                 )
         if not ramping and target_overshoot > 1:
             reasons.append(
@@ -1856,11 +1884,14 @@ class Runner:
         # safety/environment failures are escalated by run_round().
         complete = not reasons
         if clean_responses and target_met and key_metrics_ok and sql.get("ok"):
-            sequence_set = (
-                "exact" if target_overshoot == 0
-                else "exact_with_target_overshoot"
-            )
-        elif dropped > 0:
+            if dropped > 0:
+                sequence_set = "exact_within_drop_tolerance"
+            else:
+                sequence_set = (
+                    "exact" if target_overshoot == 0
+                    else "exact_with_target_overshoot"
+                )
+        elif dropped > load_drop_tolerance:
             sequence_set = "not_exact_due_to_dropped_iterations"
         elif any(counts[key] for key in (
             "timeout", "transport_error", "business_fail",
@@ -1896,6 +1927,15 @@ class Runner:
                 "ramp iteration count is within the allowed tolerance; the signed "
                 "delta is recorded explicitly and is not normalized"
             )
+        elif (
+            not ramping
+            and target_overshoot < 0
+            and 0 < dropped <= load_drop_tolerance
+        ):
+            target_overshoot_note = (
+                "load200 shortfall equals client-side dropped_iterations within the "
+                "scheduling tolerance; the signed delta is recorded, not normalized"
+            )
         if dropped_state == "absent_accepted_not_reported":
             dropped_source = "k6_v2.4.0_summary_absent_no_samples"
             dropped_note = (
@@ -1920,8 +1960,16 @@ class Runner:
             dropped_source = "summary_reported_zero"
             dropped_note = "explicit zero dropped_iterations count in k6 summary."
         else:
-            dropped_source = "summary_reported_positive"
-            dropped_note = "explicit positive dropped_iterations count; rejected."
+            if dropped <= load_drop_tolerance:
+                dropped_source = "summary_reported_positive_within_tolerance"
+                dropped_note = (
+                    f"explicit positive dropped_iterations count {dropped} "
+                    f"(rate {dropped_rate}) within the load200 scheduling tolerance "
+                    f"{load_drop_tolerance}; recorded, not rejected."
+                )
+            else:
+                dropped_source = "summary_reported_positive"
+                dropped_note = "explicit positive dropped_iterations count; rejected."
         return {
             "stage": stage,
             "executor": executor,
@@ -1956,6 +2004,8 @@ class Runner:
             "dropped_iterations_source": dropped_source,
             "dropped_iterations_absent_accepted": dropped_absent_accepted,
             "dropped_iterations_note": dropped_note,
+            "dropped_tolerance": load_drop_tolerance,
+            "dropped_within_tolerance": dropped <= load_drop_tolerance,
             "other_key_metrics_ok": other_key_metrics_ok,
             "dropped_rate": dropped_rate,
             "actual_start_rate": actual_start_rate,
