@@ -1772,7 +1772,14 @@ class Runner:
             )
         dropped_absent_accepted = False
         if dropped_state == "absent":
-            if k6_exit == 0 and other_key_metrics_ok and target_met:
+            # 摘要缺 dropped_iterations 时只有“一次都没少”才可接受；起发缺口在
+            # 容差内也不能算，因为无法区分是丢弃还是别的缺失。
+            if (
+                k6_exit == 0
+                and other_key_metrics_ok
+                and target_met
+                and started_iterations >= target_iterations
+            ):
                 dropped_state = "absent_accepted_not_reported"
                 dropped_absent_accepted = True
                 dropped = 0

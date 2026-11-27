@@ -646,6 +646,26 @@ class StageLogicTest(unittest.TestCase):
             "; ".join(record["incomplete_reasons"]),
         )
 
+    def test_absent_dropped_metric_rejected_even_within_shortfall_tolerance(self):
+        # 摘要缺 dropped_iterations 时无法区分“丢弃”与“其他缺失”，
+        # 起发缺口即使落在 0.5% 容差内也不能当作零丢弃接受。
+        data = metrics(
+            http_reqs=23999, iterations=23999, started=23999,
+            business_passes=23999, response_passes=23999,
+        )
+        del data["metrics"]["dropped_iterations"]
+        record = self.make_runner(data).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertFalse(record["complete"])
+        self.assertEqual(
+            record["dropped_iterations_metric_state"], "absent_not_accepted"
+        )
+        self.assertIn(
+            "dropped_iterations metric absent and not accepted",
+            "; ".join(record["incomplete_reasons"]),
+        )
+
     def test_missing_started_counter_is_incomplete(self):
         data = metrics()
         del data["metrics"]["payment_iteration_started"]
