@@ -1,0 +1,201 @@
+# 诊断用 PostgreSQL 查询，通过 --extend.query-path 加载。
+# 仅由 deploy/compose.observability.diagnostics.yaml overlay 挂载；默认观测栈
+# 仍使用 postgres-exporter-queries.yaml，不会加载本文件。
+#
+# exporter 的指标名由“顶层 namespace + '_' + 查询列名”拼接而成，COUNTER 使用
+# 也不会自动追加 _total，因此列名中显式保留 _total；为了让同一组诊断指标得到
+# 精确名称，按指标后缀拆成多个顶层 namespace。
+#
+# 为兼容默认查询文件，保留原有 pg_benchmark 两条锁指标；overlay 切换后仍可
+# 继续观察等待锁与已授予锁。
+pg_benchmark:
+  query: SELECT count(*) FILTER (WHERE NOT granted) AS waiting_locks, count(*) FILTER (WHERE granted) AS granted_locks FROM pg_locks
+  metrics:
+    - waiting_locks:
+        usage: GAUGE
+        description: 当前等待授予的锁数量
+    - granted_locks:
+        usage: GAUGE
+        description: 当前已授予的锁数量
+
+# 实例级 WAL 累计计数；PostgreSQL 16 的 pg_stat_wal 只有一行，查询本身不带
+# 额外维度。exporter 仍会为所有自定义指标附加固有 server="host:port" label。
+pg_diagnostics_wal:
+  query: |
+    SELECT wal_write AS write_total,
+           wal_sync AS sync_total,
+           wal_buffers_full AS buffers_full_total,
+           wal_bytes AS bytes_total
+    FROM pg_stat_wal
+  metrics:
+    - write_total:
+        usage: COUNTER
+        description: WAL 写入次数（累计）
+    - sync_total:
+        usage: COUNTER
+        description: WAL 同步次数（累计）
+    - buffers_full_total:
+        usage: COUNTER
+        description: WAL 缓冲区满导致写盘的次数（累计）
+    - bytes_total:
+        usage: COUNTER
+        description: WAL 生成字节数（累计）
+
+# WAL 写入耗时，毫秒转秒。track_wal_io_timing 关闭时 pg_stat_wal 的耗时列恒
+# 为 0，无法与“真实 0 耗时”区分；查询用 current_setting 过滤为 0 行，使该
+# 计时序列在关闭时缺失而不是伪装成 0。
+pg_diagnostics_wal_write:
+  query: |
+    SELECT wal_write_time / 1000.0 AS seconds_total
+    FROM pg_stat_wal
+    WHERE current_setting('track_wal_io_timing') = 'on'
+  metrics:
+    - seconds_total:
+        usage: COUNTER
+        description: WAL 累计写入耗时（秒）
+
+# WAL 同步耗时，毫秒转秒。只有 track_wal_io_timing 开启、fsync 开启，且
+# wal_sync_method 属于实际执行同步的 fdatasync/fsync/fsync_writethrough 时，
+# PostgreSQL 才记录该耗时；其他同步方式下查询返回 0 行，使序列缺失。
+pg_diagnostics_wal_sync:
+  query: |
+    SELECT wal_sync_time / 1000.0 AS seconds_total
+    FROM pg_stat_wal
+    WHERE current_setting('track_wal_io_timing') = 'on'
+      AND current_setting('fsync') = 'on'
+      AND current_setting('wal_sync_method') IN ('fdatasync', 'fsync', 'fsync_writethrough')
+  metrics:
+    - seconds_total:
+        usage: COUNTER
+        description: WAL 累计同步耗时（秒）
+
+# 只统计固定诊断库的活跃客户端会话等待事件。
+# target_database CTE 同时要求当前角色具备 pg_read_all_stats 权限：权限不足时
+# pg_stat_activity 会屏蔽其他会话的 state 等字段，固定枚举会被误判为 0；此时
+# CTE 为空，等待系列输出 No data，而不是六个假零。
+# pg_monitor 默认可继承 pg_read_all_stats，superuser 也满足该条件。
+# 目标库存在但当前没有等待时，固定枚举左连接后输出 6 个 0；目标库不存在时，
+# CROSS JOIN 同样使结果为 0 行，不输出伪造的 0。
+pg_diagnostics_wait:
+  query: |
+    WITH target_database AS (
+        SELECT oid
+        FROM pg_database
+        WHERE datname = 'payment_hub_diagnostics'
+          AND pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')
+    ),
+    fixed_waits(wait_event_type, wait_event) AS (
+        VALUES
+            ('IO', 'WALSync'),
+            ('IO', 'WALWrite'),
+            ('LWLock', 'WALWrite'),
+            ('LWLock', 'WALInsert'),
+            ('Lock', 'transactionid'),
+            ('IPC', 'SyncRep')
+    ),
+    observed_waits AS (
+        SELECT activity.wait_event_type,
+               activity.wait_event,
+               count(*) AS active_sessions
+        FROM pg_stat_activity AS activity
+        JOIN target_database AS target ON activity.datid = target.oid
+        WHERE activity.backend_type = 'client backend'
+          AND activity.state = 'active'
+          AND activity.pid <> pg_backend_pid()
+          AND activity.wait_event_type IS NOT NULL
+          AND activity.wait_event IS NOT NULL
+        GROUP BY activity.wait_event_type, activity.wait_event
+    )
+    SELECT fixed.wait_event_type,
+           fixed.wait_event,
+           COALESCE(observed.active_sessions, 0)::bigint AS active_sessions
+    FROM fixed_waits AS fixed
+    CROSS JOIN target_database AS target
+    LEFT JOIN observed_waits AS observed
+           ON observed.wait_event_type = fixed.wait_event_type
+          AND observed.wait_event = fixed.wait_event
+  metrics:
+    - wait_event_type:
+        usage: LABEL
+        description: 等待事件类型
+    - wait_event:
+        usage: LABEL
+        description: 等待事件名称
+    - active_sessions:
+        usage: GAUGE
+        description: 固定诊断库中处于该等待事件的活跃客户端会话数
+
+# pg_stat_io 是实例级累计视图，按 backend_type、object、context 分行，操作列
+# 需要展开为长表。每个操作独立判断 NULL：该组合不适用该操作时不输出样本。
+# writebacks 是请求写回的块数，单独作为 writeback 操作，不与 fsync 合并。
+pg_diagnostics_io_operations:
+  query: |
+    SELECT io.backend_type,
+           io.object,
+           io.context,
+           expanded.operation,
+           expanded.total
+    FROM pg_stat_io AS io
+    CROSS JOIN LATERAL (
+        VALUES
+            ('read', io.reads),
+            ('write', io.writes),
+            ('writeback', io.writebacks),
+            ('fsync', io.fsyncs),
+            ('extend', io.extends)
+    ) AS expanded(operation, total)
+    WHERE expanded.total IS NOT NULL
+  metrics:
+    - backend_type:
+        usage: LABEL
+        description: PostgreSQL 后端类型
+    - object:
+        usage: LABEL
+        description: I/O 对象类型
+    - context:
+        usage: LABEL
+        description: I/O 上下文
+    - operation:
+        usage: LABEL
+        description: I/O 操作类型
+    - total:
+        usage: COUNTER
+        description: I/O 操作次数（累计）
+
+# I/O 耗时同样展开为长表，毫秒转秒。track_io_timing 关闭时 PostgreSQL 16 的
+# 耗时列为 0，不能仅靠 NULL 判断；用 current_setting 过滤为 0 行，使计时序列
+# 缺失。打开时仍排除不适用操作产生的 NULL 行。
+pg_diagnostics_io:
+  query: |
+    SELECT io.backend_type,
+           io.object,
+           io.context,
+           expanded.operation,
+           expanded.seconds_total
+    FROM pg_stat_io AS io
+    CROSS JOIN LATERAL (
+        VALUES
+            ('read', io.read_time / 1000.0),
+            ('write', io.write_time / 1000.0),
+            ('writeback', io.writeback_time / 1000.0),
+            ('fsync', io.fsync_time / 1000.0),
+            ('extend', io.extend_time / 1000.0)
+    ) AS expanded(operation, seconds_total)
+    WHERE current_setting('track_io_timing') = 'on'
+      AND expanded.seconds_total IS NOT NULL
+  metrics:
+    - backend_type:
+        usage: LABEL
+        description: PostgreSQL 后端类型
+    - object:
+        usage: LABEL
+        description: I/O 对象类型
+    - context:
+        usage: LABEL
+        description: I/O 上下文
+    - operation:
+        usage: LABEL
+        description: I/O 操作类型
+    - seconds_total:
+        usage: COUNTER
+        description: I/O 操作累计耗时（秒）

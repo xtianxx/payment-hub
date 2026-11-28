@@ -118,6 +118,28 @@
 - `pg_stat_database` 带 `datname` 标签；当前实例通常只有 `postgres`、`template0`、`template1` 和当前测量库 4 个值。该 collector 实际还带 `datid`，它随数据库 OID 变化，但不含用户或业务标识。
 - 不采集 `pg_stat_statements`、SQL 文本和用户级高基数标签。
 
+### PostgreSQL 16 按需诊断
+
+仅显式叠加 PostgreSQL 诊断 Compose 配置时采集下表。正式基准使用原有 exporter 配置和序列预算，不依赖这些指标。
+
+| 指标 | 类型 | 标签 | 口径 |
+|---|---|---|---|
+| `pg_diagnostics_wal_write_total` | Counter | — | `wal_write`：WAL 写入次数 |
+| `pg_diagnostics_wal_sync_total` | Counter | — | `wal_sync`：单独执行 WAL 同步的次数 |
+| `pg_diagnostics_wal_write_seconds_total` | Counter | — | `wal_write_time`：WAL 累计写入耗时，毫秒转秒 |
+| `pg_diagnostics_wal_sync_seconds_total` | Counter | — | `wal_sync_time`：WAL 累计同步耗时，毫秒转秒 |
+| `pg_diagnostics_wal_buffers_full_total` | Counter | — | `wal_buffers_full`：WAL 缓冲区满而触发写出的次数 |
+| `pg_diagnostics_wal_bytes_total` | Counter | — | `wal_bytes`：生成的 WAL 字节数，不是设备实际写入字节数 |
+| `pg_diagnostics_wait_active_sessions` | Gauge | `wait_event_type`、`wait_event` | 独立诊断库中活跃客户端会话的等待快照 |
+| `pg_diagnostics_io_operations_total` | Counter | `backend_type`、`object`、`context`、`operation` | `reads`、`writes`、`writebacks`、`fsyncs`、`extends`；`writeback` 是请求写回的块数 |
+| `pg_diagnostics_io_seconds_total` | Counter | 同上 | `read_time`、`write_time`、`writeback_time`、`fsync_time`、`extend_time`；毫秒转秒 |
+
+- WAL 和 I/O 为实例级累计计数。用 `rate()` 看速率；平均耗时用累计秒数速率除以对应次数速率，分母必须大于零。`track_wal_io_timing` 或 `track_io_timing` 未开时不输出相应计时序列；`pg_stat_io` 中不适用的 `NULL` 不转换成零。
+- 当 `wal_sync_method` 为 `open_datasync` 或 `open_sync` 时，同步发生在写入调用中；单独的同步计时不适用。`fsync=off` 时也不显示独立同步耗时。对照运行应在启动前固定计时配置，不把临时切换前后的统计混用。
+- 等待事件只对 `payment_hub_diagnostics` 库计数，固定为 `IO/WALSync`、`IO/WALWrite`、`LWLock/WALWrite`、`LWLock/WALInsert`、`Lock/transactionid`、`IPC/SyncRep`。目标库不存在或监控账号无权查看其他会话统计时没有序列；已满足采集条件但未捕捉到相应等待时计数为零。每 5 秒采样可能漏掉短等待；不采集 PID、SQL、用户名、应用名或数据库名标签。
+- I/O 的 `operation` 为 `read`、`write`、`writeback`、`fsync`、`extend`；其他三维取 PostgreSQL 16 自带枚举。诊断序列不进入正式基准验收或默认 CSV 导出。
+- 表中列的是自定义标签；另有 exporter 固有的 `server`，以及 Prometheus 抓取时附加的 `job` 和 `instance`。
+
 ## 查询契约
 
 以下查询是验收和看板的基准口径。Grafana 中使用 `$__rate_interval`，文档和检查脚本使用 `[1m]`。

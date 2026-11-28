@@ -1673,6 +1673,474 @@
       ],
       "title": "抓取状态：pg_up",
       "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 94
+      },
+      "id": 36,
+      "panels": [],
+      "targets": [],
+      "title": "PostgreSQL 按需诊断",
+      "type": "row"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "WAL 平均写入耗时 = 每秒累计写入耗时 ÷ 每秒写入次数，分母为 0 时显示 No data。WAL 是实例级的累计统计，不是单库或单条 SQL。未开启 track_wal_io_timing 时 exporter 不输出计时序列，窗口内没有写入时也没有样本，两种情况都显示 No data，不补零；按需诊断采集未启用时整个面板无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 95
+      },
+      "id": 37,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_write_seconds_total{job=\"postgres\"}[$__rate_interval]) / (rate(pg_diagnostics_wal_write_total{job=\"postgres\"}[$__rate_interval]) > 0)",
+          "instant": false,
+          "legendFormat": "平均写入耗时",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 平均写入耗时",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "WAL 平均同步耗时 = 每秒累计同步耗时 ÷ 每秒单独同步次数，分母为 0 时显示 No data。wal_sync_method 为 open_datasync 或 open_sync 时同步包含在写入调用中，或 fsync=off 时，单独同步计时不适用。WAL 是实例级的累计统计；未开启 track_wal_io_timing、窗口内没有同步或按需诊断采集未启用时显示 No data，不补零。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 95
+      },
+      "id": 38,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_sync_seconds_total{job=\"postgres\"}[$__rate_interval]) / (rate(pg_diagnostics_wal_sync_total{job=\"postgres\"}[$__rate_interval]) > 0)",
+          "instant": false,
+          "legendFormat": "平均同步耗时",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 平均同步耗时",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒 WAL 写入次数，来自实例级累计计数的 rate。不是单库或单条 SQL 的维度；按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 95
+      },
+      "id": 39,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_write_total{job=\"postgres\"}[$__rate_interval])",
+          "instant": false,
+          "legendFormat": "写入次数/秒",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 写入速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒单独执行 WAL 同步的次数，来自实例级累计计数的 rate。同步方式为 open_datasync 或 open_sync，或 fsync=off 时，单独同步计数不适用；按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 103
+      },
+      "id": 40,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_sync_total{job=\"postgres\"}[$__rate_interval])",
+          "instant": false,
+          "legendFormat": "同步次数/秒",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 同步速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒生成的 WAL 字节数（wal_bytes），是生成量，不是设备实际写入字节数。实例级累计统计；按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 103
+      },
+      "id": 41,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_bytes_total{job=\"postgres\"}[$__rate_interval])",
+          "instant": false,
+          "legendFormat": "WAL 字节/秒",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 生成速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒 WAL 缓冲区满而触发写出的次数。持续偏高说明 WAL 缓冲区相对写入压力偏小；实例级累计统计，按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 103
+      },
+      "id": 42,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "rate(pg_diagnostics_wal_buffers_full_total{job=\"postgres\"}[$__rate_interval])",
+          "instant": false,
+          "legendFormat": "缓冲区满/秒",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "WAL 缓冲区满事件速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每次抓取时的活跃等待会话数快照，不是累计等待时长，不能对曲线做 rate 当作耗时。仅统计独立诊断库 payment_hub_diagnostics 的活跃客户端会话，固定 6 类 Wait Event，不采集 PID、SQL、用户名、应用名或数据库名。正常堆叠表示会话数，不是百分比；目标库不存在或按需诊断采集未启用时无数据，存在但未捕捉到等待时为 0；5 秒采样可能漏掉短等待。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "min": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 111
+      },
+      "id": 43,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"IO\", wait_event=\"WALSync\"} or pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"IO\", wait_event=\"WALWrite\"} or pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"LWLock\", wait_event=\"WALWrite\"} or pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"LWLock\", wait_event=\"WALInsert\"} or pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"Lock\", wait_event=\"transactionid\"} or pg_diagnostics_wait_active_sessions{job=\"postgres\", wait_event_type=\"IPC\", wait_event=\"SyncRep\"}",
+          "instant": false,
+          "legendFormat": "{{wait_event_type}}/{{wait_event}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "等待事件活跃会话（按 Wait Event）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒 I/O 操作数，按 backend_type、object、context、operation 保留维度，便于定位是哪类后端、对象和上下文。operation 固定为 read、write、writeback、fsync、extend；writeback 是请求写回的块数，不是 fsync 次数，两者不能相加或相减。该操作在这类后端/对象/上下文中不适用时 exporter 不输出样本，不补零；I/O 是实例级的累计统计，不是单库或单条 SQL；按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 119
+      },
+      "id": 44,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum by (backend_type, object, context, operation) (rate(pg_diagnostics_io_operations_total{job=\"postgres\", operation=~\"read|write|writeback|fsync|extend\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "{{backend_type}} · {{object}} · {{context}} · {{operation}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "I/O 操作速率（按后端/对象/上下文/操作）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每次 I/O 操作的平均耗时 = 每秒累计耗时 ÷ 每秒对应操作次数，分母必须大于 0，并按 backend_type、object、context、operation 对齐。该操作在这类后端/对象/上下文中不适用时 exporter 不输出样本，不补零；未开启 track_io_timing 时 exporter 不输出计时序列，窗口内没有对应操作时也没有样本，两种情况都显示 No data，不补零；writeback_time 对应回写块，不是 fsync。I/O 是实例级的累计统计，按需诊断采集未启用时无数据。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 119
+      },
+      "id": 45,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum by (backend_type, object, context, operation) (rate(pg_diagnostics_io_seconds_total{job=\"postgres\", operation=~\"read|write|writeback|fsync|extend\"}[$__rate_interval])) / (sum by (backend_type, object, context, operation) (rate(pg_diagnostics_io_operations_total{job=\"postgres\", operation=~\"read|write|writeback|fsync|extend\"}[$__rate_interval])) > 0)",
+          "instant": false,
+          "legendFormat": "{{backend_type}} · {{object}} · {{context}} · {{operation}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "I/O 平均操作耗时（按后端/对象/上下文/操作）",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",
