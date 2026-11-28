@@ -17,6 +17,31 @@
 
 CPU 分组隔离的是 WSL2 guest 中的直接竞争，不保证 Windows 宿主物理隔离。第一版从新库加固定预热起跑，不代表积累大量订单后的延迟。
 
+## 先独立冒烟或试跑
+
+这两个入口只运行 k6，不会启动应用、建库、做 SQL 对账或启动 Prometheus。请先准备独立测试数据库和只使用 Mock 渠道的本地应用；不要把任何转发到生产的地址当作测试地址。`BASE_URL` 必须显式指定回环地址，`PERF_API_KEY` 从环境注入，不要把真实凭据写进命令、配置文件或仓库。
+
+- `k6/smoke.js` 用少量请求确认创建支付流程是否工作，默认 2 RPS、5 秒。
+- `k6/run.js` 用短时稳定负载验证设置和观测，**不是正式基准**。本期只提供创建支付与 `steady` 负载；后续增加 API 时，把请求、数据准备和检查放在 `k6/flows/`，不复制负载配置。
+
+两者都能通过 `RATE`（1–400）、`DURATION`（1–30 整秒）、`PRE_VUS` 和 `MAX_VUS`（1–128，预分配不大于上限）覆盖默认负载。试跑默认 10 RPS、15 秒，两者默认预分配 4 个 VU、最多 8 个。每次换一个全新的订单前缀；摘要的 `payment_hub_independent_run` 记录生效配置并标记 `formal_benchmark: false`。独立入口出现调度丢弃或请求失败就返回失败，不使用正式测量阶段的丢弃容差，也不影响下文的正式五轮基准。
+
+```bash
+# 从仓库根目录用 Bash 执行。将端口改为隔离 Mock 应用的实际端口。
+export BASE_URL=http://127.0.0.1:18080
+read -r -s -p '输入本地测试 API Key: ' PERF_API_KEY
+printf '\n'
+export PERF_API_KEY
+
+./tests/benchmark/run-k6.sh smoke
+# 冒烟通过后，再运行短试跑。
+./tests/benchmark/run-k6.sh trial --rate 50 --duration 10s --pre-vus 16 --max-vus 32
+```
+
+脚本要求 `k6` 已在 `PATH` 上。每次运行会生成新订单前缀、打印仓库外的摘要路径，并保留 k6 退出码。用 `--help` 查看参数；显式参数优先于环境变量。需要自行指定摘要路径时，可直接运行 JS 入口，分别用 `SMOKE_SUMMARY_PATH` 或 `TRIAL_SUMMARY_PATH`。
+
+创建支付的一次迭代恰好发一个 HTTP 请求，因此这里的迭代到达率也就是计划 RPS。以后若一条业务流程包含多个请求，不能把两者直接等同。
+
 ## 手动重跑
 
 从仓库根目录运行。前置条件：Ubuntu WSL2 或具有相同 CPU 拓扑的 Linux、本地 Docker/Compose、`psql`、Python 3.9+、`taskset`、符合 `go.mod` 的已安装 Go、已安装的 k6 v2.4.0，以及已在本地的固定 PostgreSQL 镜像和与当前 `migrations/` 对应的迁移镜像。入口不安装工具、不自动拉镜像；需要另行准备镜像时，先核对其来源和迁移版本。
