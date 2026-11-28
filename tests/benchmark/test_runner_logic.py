@@ -385,6 +385,7 @@ class StageLogicTest(unittest.TestCase):
         )
         runner.verify_sql = lambda *args, **kwargs: {
             "ok": sql_ok,
+            "exact": args[3] if len(args) > 3 else None,
             "values": {"succeeded": args[2] if len(args) > 2 else 0},
             "seq_limit": kwargs.get("seq_limit", 0),
             "expected_count": args[2] if len(args) > 2 else 0,
@@ -658,9 +659,13 @@ class StageLogicTest(unittest.TestCase):
             "load200", 200, 120, "P", 128, 128
         )
         self.assertFalse(record["complete"])
+        self.assertFalse(record["target_met"])
+        self.assertFalse(record["drop_accounting_ok"])
+        self.assertFalse(record["dropped_within_tolerance"])
         self.assertEqual(
             record["dropped_iterations_metric_state"], "absent_not_accepted"
         )
+        self.assertEqual(record["sequence_set"], "not_exact_due_to_missing_metrics")
         self.assertIn(
             "dropped_iterations metric absent and not accepted",
             "; ".join(record["incomplete_reasons"]),
@@ -837,6 +842,263 @@ class StageLogicTest(unittest.TestCase):
         self.assertTrue(record["complete"])
         self.assertEqual(record["target_iterations"], 60000)
         self.assertAlmostEqual(record["actual_http_rate"], 200.0, places=6)
+
+
+    def test_load200_absent_dropped_metric_accepted_when_not_short(self):
+        # 实测 load200 也有零丢弃指标被 k6 省略的轮次；起发未少发时应接受。
+        data = metrics(
+            http_reqs=60001, iterations=60001, started=60001,
+            business_passes=60001, response_passes=60001,
+        )
+        del data["metrics"]["dropped_iterations"]
+        record = self.make_runner(data).stage_record(
+            "load200", 200, 300, "P", 128, 128
+        )
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertTrue(record["target_met"])
+        self.assertEqual(record["dropped_iterations_metric_state"],
+                         "absent_accepted_not_reported")
+        self.assertEqual(record["dropped_tolerance"], 300)
+        self.assertTrue(record["dropped_within_tolerance"])
+
+    def test_load200_drop_upper_bound_is_floor_without_minimum(self):
+        # 200 RPS × 0.05 秒 = 10 个计划迭代；floor(10 / 200) = 0，
+        # 不能因为“至少 10 次”的旧保底而放过 1 次丢弃。
+        runner = self.make_runner(metrics(
+            http_reqs=10, iterations=10, started=10, dropped=1,
+            business_passes=10, response_passes=10,
+        ))
+        record = runner.stage_record("load200", 200, 0.05, "P", 128, 128)
+        self.assertEqual(record["target_iterations"], 10)
+        self.assertEqual(record["dropped_tolerance"], 0)
+        self.assertEqual(
+            record["target_check"], "planned_or_plus_one_within_drop_tolerance"
+        )
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["dropped_within_tolerance"])
+        self.assertIn(
+            "dropped_iterations 1 exceeds tolerance 0",
+            "; ".join(record["incomplete_reasons"]),
+        )
+
+    def test_load200_drop_exactly_at_upper_bound_is_complete(self):
+        runner = self.make_runner(metrics(
+            http_reqs=59700, iterations=59700, started=59700, dropped=300,
+            business_passes=59700, response_passes=59700,
+        ))
+        record = runner.stage_record("load200", 200, 300, "P", 128, 128)
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertEqual(record["target_iterations"], 60000)
+        self.assertEqual(record["dropped_tolerance"], 300)
+        self.assertTrue(record["target_met"])
+        self.assertTrue(record["drop_accounting_ok"])
+        self.assertTrue(record["dropped_within_tolerance"])
+        self.assertEqual(record["sequence_set"], "exact_within_drop_tolerance")
+        self.assertFalse(record["sequence_set_exact"])
+        self.assertEqual(record["sql"]["expected_count"], 59700)
+        self.assertEqual(record["sql"]["seq_limit"], 59700)
+        self.assertEqual(record["sql"]["exact"], 1)
+
+    def test_load200_drop_one_over_upper_bound_is_rejected(self):
+        runner = self.make_runner(metrics(
+            http_reqs=59699, iterations=59699, started=59699, dropped=301,
+            business_passes=59699, response_passes=59699,
+        ))
+        record = runner.stage_record("load200", 200, 300, "P", 128, 128)
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["fatal"])
+        self.assertEqual(record["dropped_tolerance"], 300)
+        self.assertFalse(record["target_met"])
+        self.assertFalse(record["drop_accounting_ok"])
+        self.assertFalse(record["dropped_within_tolerance"])
+        self.assertIn(
+            "dropped_iterations 301 exceeds tolerance 300",
+            "; ".join(record["incomplete_reasons"]),
+        )
+        self.assertEqual(record["sequence_set"], "not_exact_due_to_dropped_iterations")
+
+    def test_load200_zero_drops_with_unexplained_small_shortfall_is_rejected(self):
+        # 显式零不能解释 24,000 → 23,999 的缺口，即使缺口落在旧 0.5% 容差内。
+        runner = self.make_runner(metrics(
+            http_reqs=23999, iterations=23999, started=23999, dropped=0,
+            business_passes=23999, response_passes=23999,
+        ))
+        record = runner.stage_record("load200", 200, 120, "P", 128, 128)
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["target_met"])
+        self.assertFalse(record["drop_accounting_ok"])
+        self.assertFalse(record["dropped_within_tolerance"])
+        self.assertEqual(record["sequence_set"], "not_exact_due_to_target_shortfall")
+        reasons = "; ".join(record["incomplete_reasons"])
+        self.assertIn("below target 24000 (tolerance 120)", reasons)
+        self.assertIn(
+            "started + dropped_iterations = 23999 is not planned 24000 or 24001",
+            reasons,
+        )
+        self.assertEqual(record["sql"]["expected_count"], 23999)
+        self.assertEqual(record["sql"]["exact"], 1)
+
+    def test_load200_positive_drops_that_do_not_reconcile_are_rejected(self):
+        # 23,998 起发 + 1 次丢弃 = 23,999，仍然无法解释到计划数或计划+1。
+        runner = self.make_runner(metrics(
+            http_reqs=23998, iterations=23998, started=23998, dropped=1,
+            business_passes=23998, response_passes=23998,
+        ))
+        record = runner.stage_record("load200", 200, 120, "P", 128, 128)
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["target_met"])
+        self.assertFalse(record["drop_accounting_ok"])
+        self.assertFalse(record["dropped_within_tolerance"])
+        self.assertEqual(record["sequence_set"], "not_exact_due_to_dropped_iterations")
+        self.assertIn(
+            "started + dropped_iterations = 23999 is not planned 24000 or 24001",
+            "; ".join(record["incomplete_reasons"]),
+        )
+        self.assertEqual(record["sql"]["expected_count"], 23998)
+        self.assertEqual(record["sql"]["exact"], 1)
+
+    def test_load200_drop_at_planned_plus_one_is_not_sequence_exact(self):
+        # 起发 24,000 + 丢弃 1 = 24,001 按计划+1 接受，但实际发生丢弃，
+        # 不能把 sequence_set_exact 或 target_exact 标成精确。
+        runner = self.make_runner(metrics(
+            http_reqs=24000, iterations=24000, started=24000, dropped=1,
+            business_passes=24000, response_passes=24000,
+        ))
+        record = runner.stage_record("load200", 200, 120, "P", 128, 128)
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertTrue(record["target_met"])
+        self.assertTrue(record["drop_accounting_ok"])
+        self.assertTrue(record["dropped_within_tolerance"])
+        self.assertEqual(record["target_overshoot"], 0)
+        self.assertFalse(record["target_exact"])
+        self.assertEqual(record["sequence_set"], "exact_within_drop_tolerance")
+        self.assertFalse(record["sequence_set_exact"])
+
+    def test_rampup_absent_dropped_metric_accepts_measured_2499(self):
+        # 2026-11-27 实测升载 2,499/2,500；k6 省略零丢弃指标时仍应按
+        # ramp 的 ±2% 目标容差接受。
+        data = metrics(
+            http_reqs=2499, iterations=2499, started=2499,
+            business_passes=2499, response_passes=2499,
+        )
+        del data["metrics"]["dropped_iterations"]
+        record = self.make_runner(data).stage_record(
+            "rampup", 200, 20, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=50,
+        )
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertTrue(record["target_met"])
+        self.assertEqual(record["dropped_iterations_metric_state"],
+                         "absent_accepted_not_reported")
+        self.assertEqual(record["dropped_tolerance"], 0)
+        self.assertTrue(record["dropped_within_tolerance"])
+        self.assertEqual(
+            record["sequence_set"],
+            "exact_with_target_shortfall_within_tolerance",
+        )
+        self.assertFalse(record["sequence_set_exact"])
+        self.assertEqual(record["sql"]["exact"], 1)
+
+    def test_rampdown_absent_dropped_metric_accepts_measured_2999(self):
+        # 2026-11-27 实测降载 2,999/3,000；省略零丢弃指标不等于已报告丢弃。
+        data = metrics(
+            http_reqs=2999, iterations=2999, started=2999,
+            business_passes=2999, response_passes=2999,
+        )
+        del data["metrics"]["dropped_iterations"]
+        record = self.make_runner(data).stage_record(
+            "rampdown", 0, 30, "P", 128, 128,
+            executor="ramping-arrival-rate", start_rate=200,
+        )
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertTrue(record["target_met"])
+        self.assertEqual(record["dropped_iterations_metric_state"],
+                         "absent_accepted_not_reported")
+        self.assertEqual(record["dropped_tolerance"], 0)
+        self.assertTrue(record["dropped_within_tolerance"])
+        self.assertEqual(
+            record["sequence_set"],
+            "exact_with_target_shortfall_within_tolerance",
+        )
+        self.assertFalse(record["sequence_set_exact"])
+        self.assertEqual(record["sql"]["exact"], 1)
+
+    def test_fractional_summary_counts_are_rejected(self):
+        for metric in (
+            "http_reqs",
+            "iterations",
+            "payment_iteration_started",
+            "payment_timeout",
+        ):
+            with self.subTest(metric=metric):
+                data = metrics()
+                data["metrics"][metric]["values"]["count"] += 0.5
+                record = self.make_runner(data).stage_record(
+                    "load200", 200, 120, "P", 128, 128
+                )
+                self.assertFalse(record["complete"])
+                self.assertFalse(record["key_metrics_ok"])
+                self.assertIn(f"{metric}.count", record["missing_metrics"])
+
+    def test_fractional_passes_are_rejected(self):
+        data = metrics()
+        data["metrics"]["payment_business_ok"]["values"]["passes"] += 0.5
+        record = self.make_runner(data).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["key_metrics_ok"])
+        self.assertIn("payment_business_ok.passes", record["missing_metrics"])
+
+    def test_optional_counter_absent_is_zero_but_malformed_is_rejected(self):
+        absent = metrics()
+        for metric_name in (
+            "payment_business_fail",
+            "payment_issues",
+            "payment_timeout",
+            "payment_transport_error",
+            "payment_status_5xx",
+            "payment_status_4xx",
+            "payment_status_other",
+        ):
+            del absent["metrics"][metric_name]
+        record = self.make_runner(absent).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertTrue(record["key_metrics_ok"])
+        self.assertEqual(record["timeout"], 0)
+
+        malformed = metrics()
+        malformed["metrics"]["payment_timeout"] = {"values": {}}
+        record = self.make_runner(malformed).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertFalse(record["complete"])
+        self.assertFalse(record["key_metrics_ok"])
+        self.assertIn("payment_timeout.count", record["missing_metrics"])
+
+    def test_fractional_dropped_count_is_rejected(self):
+        data = metrics()
+        data["metrics"]["dropped_iterations"]["values"]["count"] = 1.5
+        record = self.make_runner(data).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertFalse(record["complete"])
+        self.assertEqual(
+            record["dropped_iterations_metric_state"], "present_malformed"
+        )
+        self.assertIn("dropped_iterations.malformed", record["missing_metrics"])
+        self.assertFalse(record["dropped_within_tolerance"])
+
+    def test_integral_float_summary_count_is_accepted(self):
+        data = metrics()
+        data["metrics"]["http_reqs"]["values"]["count"] = 24000.0
+        record = self.make_runner(data).stage_record(
+            "load200", 200, 120, "P", 128, 128
+        )
+        self.assertTrue(record["complete"], record["incomplete_reasons"])
+        self.assertEqual(record["http_reqs"], 24000)
 
 
 class InterruptRecordTest(unittest.TestCase):

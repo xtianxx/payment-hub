@@ -31,6 +31,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -104,6 +105,33 @@ def dollar_tag(*texts, base="ph"):
     while any(f"${tag}$" in text for text in texts):
         tag += "_"
     return f"${tag}$"
+
+
+def parse_nonnegative_integer(raw):
+    """Parse a non-negative integral JSON number; reject booleans and fractions."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0 or not raw.is_integer():
+            return None
+        return int(raw)
+    return None
+
+
+def parse_summary_count(values):
+    """Parse one non-negative integer k6 summary count.
+
+    k6 writes counts as integers. A missing value, a boolean, a string, a
+    negative number, an infinity/NaN or a fractional number is not a valid
+    count and must not be truncated into one.
+    """
+    if not isinstance(values, dict):
+        return None
+    return parse_nonnegative_integer(values.get("count"))
+
+
 TARGET_RATE = 200
 SMOKE_RATE = 2
 SMOKE_DURATION_S = 5
@@ -116,11 +144,12 @@ RAMPDOWN_DURATION_S = 30
 RAMP_TOLERANCE_RATIO = 0.02
 RAMP_MIN_TOLERANCE = 10
 # load200 的客户端调度余量：k6 constant-arrival-rate 在瞬时停顿占满 VU 时会
-# 丢弃到达事件（该迭代从未发出，不是服务端失败）。允许不超过 0.5% 的计划
-# 迭代被丢弃，并在 summary 中如实记录；服务端超时、传输、HTTP 和业务错误
-# 仍按零容忍处理，降载阶段也不适用本容差。
-LOAD_DROP_TOLERANCE_RATIO = 0.005
-LOAD_DROP_MIN_TOLERANCE = 10
+# 丢弃到达事件（该迭代从未发出，不是服务端失败）。有效丢弃上限固定为
+# floor(计划迭代数 / 200)，不设最小保底；200 RPS × 300 秒时恰为 300（0.5%）。
+# 丢弃必须在 summary 中如实报告，且起发数加已报告的丢弃数必须等于计划数或
+# 计划数加一；服务端超时、传输、HTTP 和业务错误仍按零容忍处理，其他阶段也
+# 不适用本容差。
+LOAD_DROP_TOLERANCE_DIVISOR = 200
 MAX_VUS = 128
 SMOKE_PRE_VUS = 4
 SMOKE_MAX_VUS = 8
@@ -1508,7 +1537,14 @@ class Runner:
 
     @staticmethod
     def metric_values(data, name):
-        return data.get("metrics", {}).get(name, {}).get("values", {})
+        metrics = data.get("metrics", {})
+        if not isinstance(metrics, dict):
+            return {}
+        metric = metrics.get(name, {})
+        if not isinstance(metric, dict):
+            return {}
+        values = metric.get("values", {})
+        return values if isinstance(values, dict) else {}
 
     def stage_record(
         self,
@@ -1541,14 +1577,12 @@ class Runner:
             max(RAMP_MIN_TOLERANCE, int(round(expected_iterations * RAMP_TOLERANCE_RATIO)))
             if ramping else 0
         )
-        # load200 允许不超过 0.5% 的客户端调度丢弃；ramp 阶段仍用 ±2% 迭代数容差，
-        # 降载阶段的丢弃按原规则判为不合格。
+        # load200 允许客户端调度丢弃，但上限是 floor(计划迭代数 / 200)，
+        # 不设最小保底；ramp 阶段仍用 ±2% 迭代数容差，其他阶段的已报告
+        # 丢弃按零容忍处理。
         load_drop_tolerance = 0
         if stage == "load200" and not ramping:
-            load_drop_tolerance = max(
-                LOAD_DROP_MIN_TOLERANCE,
-                int(round(target_iterations * LOAD_DROP_TOLERANCE_RATIO)),
-            )
+            load_drop_tolerance = target_iterations // LOAD_DROP_TOLERANCE_DIVISOR
             target_tolerance = load_drop_tolerance
         cpu = observation.get("cpu", {})
         iterations_semantics = (
@@ -1598,6 +1632,7 @@ class Runner:
                 ),
                 "dropped_tolerance": load_drop_tolerance,
                 "dropped_within_tolerance": False,
+                "drop_accounting_ok": None,
                 "other_key_metrics_ok": False,
                 "dropped_rate": None,
                 "actual_start_rate": None,
@@ -1644,9 +1679,9 @@ class Runner:
             metrics = {}
         http_values = self.metric_values(data, "http_reqs")
         iterations_values = self.metric_values(data, "iterations")
+        started_values = self.metric_values(data, "payment_iteration_started")
         dropped_metric_present = "dropped_iterations" in metrics
         dropped_metric = metrics.get("dropped_iterations")
-        dropped_values = {}
         dropped_state = "absent"
         dropped = 0
         if dropped_metric_present:
@@ -1654,27 +1689,21 @@ class Runner:
                 dropped_state = "present_malformed"
             else:
                 dropped_values = dropped_metric.get("values")
-                if not isinstance(dropped_values, dict):
+                parsed_dropped = parse_summary_count(dropped_values)
+                if parsed_dropped is None:
                     dropped_state = "present_malformed"
                 else:
-                    raw_count = dropped_values.get("count")
-                    if (
-                        isinstance(raw_count, (int, float))
-                        and not isinstance(raw_count, bool)
-                        and raw_count >= 0
-                        and int(raw_count) == raw_count
-                    ):
-                        dropped = int(raw_count)
-                        dropped_state = (
-                            "reported_zero" if dropped == 0 else "reported_positive"
-                        )
-                    else:
-                        dropped_state = "present_malformed"
-        started_values = self.metric_values(data, "payment_iteration_started")
-        http_reqs = int(http_values.get("count", 0) or 0)
-        iterations = int(iterations_values.get("count", 0) or 0)
+                    dropped = parsed_dropped
+                    dropped_state = (
+                        "reported_zero" if dropped == 0 else "reported_positive"
+                    )
+        http_count = parse_summary_count(http_values)
+        iterations_count = parse_summary_count(iterations_values)
+        started_count = parse_summary_count(started_values)
+        http_reqs = http_count if http_count is not None else 0
+        iterations = iterations_count if iterations_count is not None else 0
         completed_iterations = iterations
-        started_iterations = int(started_values.get("count", 0) or 0)
+        started_iterations = started_count if started_count is not None else 0
         duration = self.metric_values(data, "http_req_duration")
         p95 = duration.get("p(95)")
         p99 = duration.get("p(99)")
@@ -1682,46 +1711,62 @@ class Runner:
         response_values = self.metric_values(data, "payment_response_received")
         business_rate = business_values.get("rate")
         response_rate = response_values.get("rate")
-        business_passes = business_values.get("passes")
-        response_passes = response_values.get("passes")
+        business_passes = parse_nonnegative_integer(business_values.get("passes"))
+        response_passes = parse_nonnegative_integer(response_values.get("passes"))
         http_failed_values = self.metric_values(data, "http_req_failed")
         checks_values = self.metric_values(data, "checks")
         http_failed = http_failed_values.get("rate")
         checks_rate = checks_values.get("rate")
         vus_values = self.metric_values(data, "vus_max")
         vus_max = vus_values.get("max")
-        counts = {
-            "business_fail": int(self.metric_values(data, "payment_business_fail").get("count", 0)),
-            "issues": int(self.metric_values(data, "payment_issues").get("count", 0)),
-            "timeout": int(self.metric_values(data, "payment_timeout").get("count", 0)),
-            "transport_error": int(self.metric_values(data, "payment_transport_error").get("count", 0)),
-            "status_5xx": int(self.metric_values(data, "payment_status_5xx").get("count", 0)),
-            "status_4xx": int(self.metric_values(data, "payment_status_4xx").get("count", 0)),
-            "status_other": int(self.metric_values(data, "payment_status_other").get("count", 0)),
-            "vus_max": vus_max,
-        }
+        counter_metrics = (
+            ("business_fail", "payment_business_fail"),
+            ("issues", "payment_issues"),
+            ("timeout", "payment_timeout"),
+            ("transport_error", "payment_transport_error"),
+            ("status_5xx", "payment_status_5xx"),
+            ("status_4xx", "payment_status_4xx"),
+            ("status_other", "payment_status_other"),
+        )
+        counter_counts = {}
+        malformed_counter_metrics = []
+        for key, metric_name in counter_metrics:
+            if metric_name not in metrics:
+                # k6 omits a counter from the summary when it never samples.
+                counter_counts[key] = 0
+                continue
+            metric = metrics.get(metric_name)
+            values = metric.get("values") if isinstance(metric, dict) else None
+            value = parse_summary_count(values)
+            if value is None:
+                malformed_counter_metrics.append(f"{metric_name}.count")
+                counter_counts[key] = 0
+            else:
+                counter_counts[key] = value
+        counts = {**counter_counts, "vus_max": vus_max}
         missing_metrics = []
-        if not isinstance(http_values.get("count"), (int, float)):
+        if http_count is None:
             missing_metrics.append("http_reqs.count")
-        if not isinstance(iterations_values.get("count"), (int, float)):
+        if iterations_count is None:
             missing_metrics.append("iterations.count")
         # dropped_iterations is evaluated separately: k6 v2.4.0 omits the
         # metric from the summary when no drop samples were emitted. A complete
         # absence is accepted only under the conditions below, while a present
         # but malformed bucket or an explicit positive count is rejected.
-        if not isinstance(started_values.get("count"), (int, float)):
+        if started_count is None:
             missing_metrics.append("payment_iteration_started.count")
+        missing_metrics.extend(malformed_counter_metrics)
         if not isinstance(p95, (int, float)):
             missing_metrics.append("http_req_duration.p(95)")
         if not isinstance(p99, (int, float)):
             missing_metrics.append("http_req_duration.p(99)")
         if not isinstance(business_rate, (int, float)):
             missing_metrics.append("payment_business_ok.rate")
-        if not isinstance(business_passes, (int, float)):
+        if business_passes is None:
             missing_metrics.append("payment_business_ok.passes")
         if not isinstance(response_rate, (int, float)):
             missing_metrics.append("payment_response_received.rate")
-        if not isinstance(response_passes, (int, float)):
+        if response_passes is None:
             missing_metrics.append("payment_response_received.passes")
         if not isinstance(http_failed, (int, float)):
             missing_metrics.append("http_req_failed.rate")
@@ -1742,6 +1787,14 @@ class Runner:
             round(dropped / target_iterations, 9) if target_iterations else None
         )
         target_overshoot = started_iterations - target_iterations
+        reported_drops_usable = (
+            dropped_state == "reported_zero"
+            or (
+                dropped_state == "reported_positive"
+                and dropped <= load_drop_tolerance
+            )
+        )
+        drop_accounting_ok = None
         if stage == "smoke":
             target_check = "smoke_tolerance_10_or_11"
             allowed_targets = {target_iterations, target_iterations + 1}
@@ -1756,12 +1809,16 @@ class Runner:
                 abs(started_iterations - target_iterations) <= target_tolerance
                 and abs(completed_iterations - target_iterations) <= target_tolerance
             )
-        elif stage == "load200" and load_drop_tolerance:
-            target_check = "at_least_target_within_drop_tolerance"
+        elif stage == "load200":
+            # 已报告且在容差内的丢弃必须把起发/完成补到计划数或计划+1；
+            # 超出上限的丢弃不能参与对账，仍由下方超限原因判失败。
+            target_check = "planned_or_plus_one_within_drop_tolerance"
             allowed_targets = None
+            planned_targets = (target_iterations, target_iterations + 1)
+            effective_dropped = dropped if reported_drops_usable else 0
             target_met = (
-                started_iterations >= target_iterations - load_drop_tolerance
-                and completed_iterations >= target_iterations - load_drop_tolerance
+                started_iterations + effective_dropped in planned_targets
+                and completed_iterations + effective_dropped in planned_targets
             )
         else:
             target_check = "at_least_target"
@@ -1772,14 +1829,9 @@ class Runner:
             )
         dropped_absent_accepted = False
         if dropped_state == "absent":
-            # 摘要缺 dropped_iterations 时只有“一次都没少”才可接受；起发缺口在
-            # 容差内也不能算，因为无法区分是丢弃还是别的缺失。
-            if (
-                k6_exit == 0
-                and other_key_metrics_ok
-                and target_met
-                and started_iterations >= target_iterations
-            ):
+            # 摘要缺 dropped_iterations 时只有 target_met 才可接受；load200
+            # 的 target_met 已要求不少发，ramp/其他仍用原目标规则。
+            if k6_exit == 0 and other_key_metrics_ok and target_met:
                 dropped_state = "absent_accepted_not_reported"
                 dropped_absent_accepted = True
                 dropped = 0
@@ -1788,6 +1840,14 @@ class Runner:
                 missing_metrics.append("dropped_iterations.count")
         elif dropped_state == "present_malformed":
             missing_metrics.append("dropped_iterations.malformed")
+        if stage == "load200" and not ramping:
+            drop_accounting_ok = bool(
+                target_met
+                and (
+                    reported_drops_usable
+                    or dropped_state == "absent_accepted_not_reported"
+                )
+            )
         key_metrics_ok = not missing_metrics
         clean_responses = (
             dropped <= load_drop_tolerance
@@ -1820,7 +1880,7 @@ class Runner:
         elif dropped_state == "present_malformed":
             reasons.append(
                 "dropped_iterations metric present but malformed "
-                "(count missing, non-numeric or negative)"
+                "(count missing, non-numeric, fractional or negative)"
             )
         if k6_exit != 0:
             reasons.append(f"k6 exit {k6_exit}")
@@ -1849,6 +1909,29 @@ class Runner:
                     f"{stage} started/completed {started_iterations}/{iterations} "
                     f"outside ±{target_tolerance} of expected {target_iterations}"
                 )
+            elif stage == "load200":
+                if (
+                    started_iterations < target_iterations
+                    or completed_iterations < target_iterations
+                ):
+                    detail = (
+                        f"started/completed {started_iterations}/{iterations} "
+                        f"below target {target_iterations} "
+                        f"(tolerance {load_drop_tolerance})"
+                    )
+                else:
+                    detail = (
+                        f"started/completed {started_iterations}/{iterations} "
+                        f"outside planned target {target_iterations} or "
+                        f"{target_iterations + 1} after drop accounting"
+                    )
+                if reported_drops_usable:
+                    detail += (
+                        f"; started + dropped_iterations = "
+                        f"{started_iterations + dropped} is not planned "
+                        f"{target_iterations} or {target_iterations + 1}"
+                    )
+                reasons.append(detail)
             else:
                 reasons.append(
                     f"started/completed {started_iterations}/{iterations} "
@@ -1893,11 +1976,14 @@ class Runner:
         if clean_responses and target_met and key_metrics_ok and sql.get("ok"):
             if dropped > 0:
                 sequence_set = "exact_within_drop_tolerance"
+            elif target_overshoot == 0:
+                sequence_set = "exact"
+            elif target_overshoot > 0:
+                sequence_set = "exact_with_target_overshoot"
             else:
-                sequence_set = (
-                    "exact" if target_overshoot == 0
-                    else "exact_with_target_overshoot"
-                )
+                # 升载/降载的实际迭代数可在目标容差内少一次，不能误标成
+                # “overshoot”；这类阶段没有已报告丢弃。
+                sequence_set = "exact_with_target_shortfall_within_tolerance"
         elif dropped > load_drop_tolerance:
             sequence_set = "not_exact_due_to_dropped_iterations"
         elif any(counts[key] for key in (
@@ -1907,6 +1993,16 @@ class Runner:
             sequence_set = "not_exact_due_to_incomplete_or_failed_responses"
         elif not key_metrics_ok:
             sequence_set = "not_exact_due_to_missing_metrics"
+        elif (
+            stage == "load200"
+            and not ramping
+            and dropped > 0
+            and dropped <= load_drop_tolerance
+            and not target_met
+            and http_reqs == iterations
+            and started_iterations == iterations
+        ):
+            sequence_set = "not_exact_due_to_dropped_iterations"
         elif not target_met:
             sequence_set = "not_exact_due_to_target_shortfall"
         elif started_iterations != iterations:
@@ -1938,18 +2034,20 @@ class Runner:
             not ramping
             and target_overshoot < 0
             and 0 < dropped <= load_drop_tolerance
+            and target_met
         ):
             target_overshoot_note = (
-                "load200 shortfall equals client-side dropped_iterations within the "
-                "scheduling tolerance; the signed delta is recorded, not normalized"
+                "load200 shortfall is explained by client-side dropped_iterations "
+                "within the scheduling tolerance; the signed delta is recorded, "
+                "not normalized"
             )
         if dropped_state == "absent_accepted_not_reported":
             dropped_source = "k6_v2.4.0_summary_absent_no_samples"
             dropped_note = (
                 "k6 v2.4.0 omitted dropped_iterations because no drop samples "
                 "were emitted; accepted as not reported only because k6 exit=0, "
-                "other key metrics are complete and target is aligned. This is "
-                "not an explicit zero sample."
+                "other key metrics are complete and target is aligned within this "
+                "stage's rules. This is not an explicit zero sample."
             )
         elif dropped_state == "absent_not_accepted":
             dropped_source = "summary_absent_not_accepted"
@@ -1961,22 +2059,47 @@ class Runner:
             dropped_source = "summary_present_malformed"
             dropped_note = (
                 "dropped_iterations metric is present but values.count is "
-                "missing, non-numeric or negative; rejected."
+                "missing, non-numeric, fractional or negative; rejected."
             )
         elif dropped_state == "reported_zero":
             dropped_source = "summary_reported_zero"
-            dropped_note = "explicit zero dropped_iterations count in k6 summary."
+            if stage == "load200" and not ramping and not drop_accounting_ok:
+                dropped_note = (
+                    "explicit zero dropped_iterations count in k6 summary; it "
+                    "leaves an unexplained start gap instead of explaining the "
+                    "planned or planned+1 target."
+                )
+            else:
+                dropped_note = "explicit zero dropped_iterations count in k6 summary."
         else:
             if dropped <= load_drop_tolerance:
                 dropped_source = "summary_reported_positive_within_tolerance"
-                dropped_note = (
-                    f"explicit positive dropped_iterations count {dropped} "
-                    f"(rate {dropped_rate}) within the load200 scheduling tolerance "
-                    f"{load_drop_tolerance}; recorded, not rejected."
-                )
+                if stage == "load200" and not ramping and not drop_accounting_ok:
+                    dropped_note = (
+                        f"explicit positive dropped_iterations count {dropped} "
+                        f"(rate {dropped_rate}) is within the load200 scheduling "
+                        f"tolerance {load_drop_tolerance}, but started + dropped "
+                        "does not equal planned or planned+1; not accepted as "
+                        "explaining the start gap."
+                    )
+                else:
+                    dropped_note = (
+                        f"explicit positive dropped_iterations count {dropped} "
+                        f"(rate {dropped_rate}) within the load200 scheduling tolerance "
+                        f"{load_drop_tolerance}; recorded, not rejected."
+                    )
             else:
                 dropped_source = "summary_reported_positive"
                 dropped_note = "explicit positive dropped_iterations count; rejected."
+        drop_evidence_usable = (
+            reported_drops_usable
+            or dropped_state == "absent_accepted_not_reported"
+        )
+        if stage == "load200" and not ramping:
+            drop_evidence_usable = bool(drop_accounting_ok)
+        dropped_within_tolerance = bool(
+            drop_evidence_usable and dropped <= load_drop_tolerance
+        )
         return {
             "stage": stage,
             "executor": executor,
@@ -2012,7 +2135,8 @@ class Runner:
             "dropped_iterations_absent_accepted": dropped_absent_accepted,
             "dropped_iterations_note": dropped_note,
             "dropped_tolerance": load_drop_tolerance,
-            "dropped_within_tolerance": dropped <= load_drop_tolerance,
+            "dropped_within_tolerance": dropped_within_tolerance,
+            "drop_accounting_ok": drop_accounting_ok,
             "other_key_metrics_ok": other_key_metrics_ok,
             "dropped_rate": dropped_rate,
             "actual_start_rate": actual_start_rate,
@@ -2020,7 +2144,9 @@ class Runner:
             "actual_http_rate": actual_http_rate,
             "target_check": target_check,
             "target_met": target_met,
-            "target_exact": bool(target_met and target_overshoot == 0),
+            "target_exact": bool(
+                target_met and target_overshoot == 0 and dropped == 0
+            ),
             "started_target_delta": started_iterations - target_iterations,
             "completed_target_delta": completed_iterations - target_iterations,
             "target_overshoot": target_overshoot,
@@ -2041,6 +2167,7 @@ class Runner:
                 clean_responses
                 and target_met
                 and target_overshoot == 0
+                and dropped == 0
                 and key_metrics_ok
                 and sql.get("ok")
             ),
