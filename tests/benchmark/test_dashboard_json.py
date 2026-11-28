@@ -2,7 +2,7 @@
 
 断言范围：
 - 固定 UID、标题、schemaVersion、时间范围和刷新间隔；
-- 面板数量、五行行标题、每个面板的 id/type/title/gridPos/targets；
+- 面板数量、分组行标题、每个面板的 id/type/title/gridPos/targets；
 - “Go 资源”行下的 goroutine、堆、GC、进程 CPU 与常驻内存面板；
 - 所有 target.expr 中的契约指标名与 $__rate_interval / $__range 口径；
 - 不出现 usename、application_name 或订单号类标签；
@@ -29,11 +29,12 @@ EXPECTED_TITLE = "Payment Hub 压测总览"
 EXPECTED_SCHEMA_VERSION = 39
 EXPECTED_TIME = {"from": "now-6h", "to": "now"}
 EXPECTED_REFRESH = "30s"
-EXPECTED_PANEL_COUNT = 27
+EXPECTED_PANEL_COUNT = 35
 EXPECTED_GROUP_TITLES = (
     "HTTP 请求",
     "Go 资源",
     "数据库连接池",
+    "数据库耗时诊断",
     "PostgreSQL",
     "抓取状态",
 )
@@ -88,6 +89,12 @@ REQUIRED_METRICS = (
     "pg_up",
 ) + GO_RESOURCE_METRICS
 REQUIRED_UP_SELECTORS = ('up{job="payment-hub"}', 'up{job="postgres"}')
+DB_DURATION_METRICS = (
+    "payment_hub_db_pool_acquire_duration_seconds",
+    "payment_hub_db_pool_hold_duration_seconds",
+    "payment_hub_db_transaction_duration_seconds",
+    "payment_hub_db_commit_duration_seconds",
+)
 FORBIDDEN_LABEL_TOKENS = (
     "usename",
     "application_name",
@@ -145,7 +152,7 @@ class DashboardJsonTest(unittest.TestCase):
         self.assertEqual(self.dashboard["time"], EXPECTED_TIME)
         self.assertEqual(self.dashboard["refresh"], EXPECTED_REFRESH)
 
-    def test_panel_count_and_five_group_titles(self):
+    def test_panel_count_and_group_titles(self):
         self.assertIsInstance(self.panels, list)
         self.assertEqual(len(self.panels), EXPECTED_PANEL_COUNT)
         row_titles = [
@@ -265,6 +272,36 @@ class DashboardJsonTest(unittest.TestCase):
                 self.assertIn(selector, text)
         self.assertRegex(text, r"(?<![A-Za-z0-9_])up\{")
         self.assertRegex(text, r"(?<![A-Za-z0-9_])pg_up\b")
+
+    def test_database_durations_include_quantiles_and_sample_counts(self):
+        expressions = all_expressions(self.dashboard)
+        for metric in DB_DURATION_METRICS:
+            with self.subTest(metric=metric):
+                quantiles = [
+                    expr for expr in expressions if f"{metric}_bucket" in expr
+                ]
+                for quantile in ("0.95", "0.99"):
+                    self.assertTrue(
+                        any(f"histogram_quantile({quantile}," in expr for expr in quantiles),
+                        f"{metric} 缺少分位数 {quantile}",
+                    )
+                self.assertTrue(
+                    any(f"{metric}_count" in expr for expr in expressions),
+                    f"{metric} 缺少样本量",
+                )
+                if metric.endswith(("transaction_duration_seconds", "commit_duration_seconds")):
+                    self.assertTrue(all("operation" in expr for expr in quantiles))
+
+    def test_rolling_http_quantiles_use_the_same_route_and_window(self):
+        expressions = [
+            expr for expr in all_expressions(self.dashboard)
+            if "payment_hub_http_request_duration_seconds_bucket" in expr
+            and "$__rate_interval" in expr
+        ]
+        p95 = [expr for expr in expressions if "histogram_quantile(0.95," in expr]
+        self.assertEqual(len(p95), 1)
+        self.assertIn("sum by (le, route)", p95[0])
+        self.assertIn(p95[0].replace("histogram_quantile(0.95,", "histogram_quantile(0.99,"), expressions)
 
     def test_queries_use_grafana_time_variables(self):
         expressions = all_expressions(self.dashboard)

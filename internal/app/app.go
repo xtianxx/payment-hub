@@ -130,17 +130,40 @@ func realRuntimeDeps() runtimeDeps {
 			if provider.BusinessPoolStats() == nil {
 				return nil, ErrStartup
 			}
-			return metrics.NewRuntimeWithPool(provider.BusinessPoolStats), nil
+			runtime := metrics.NewRuntimeWithPool(provider.BusinessPoolStats)
+			if dbMetricsProvider, ok := db.(databaseMetricsProvider); ok && dbMetricsProvider != nil {
+				dbMetricsProvider.DatabaseMetrics().Register(runtime.Registry)
+			}
+			return runtime, nil
 		},
 		newBusiness:      productionNewBusiness,
 		businessRequired: true,
 	}
 }
 
+// databaseInstrumentationKey is private to the application runtime
+// orchestration. Only the lifecycle sets it after explicit database timing
+// diagnostics have been enabled, and only the database opener reads it.
+type databaseInstrumentationKey struct{}
+
+func withDatabaseInstrumentation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, databaseInstrumentationKey{}, true)
+}
+
+func databaseInstrumentationEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(databaseInstrumentationKey{}).(bool)
+	return enabled
+}
+
 func openRuntimeDatabase(ctx context.Context, databaseURL string) (runtimeDatabase, error) {
 	config, err := parseRuntimeDatabaseConfig(databaseURL)
 	if err != nil {
 		return nil, err
+	}
+	var dbMetrics *metrics.DBMetrics
+	if databaseInstrumentationEnabled(ctx) {
+		dbMetrics = metrics.NewDBMetrics()
+		config.ConnConfig.Tracer = dbMetrics
 	}
 	runtimePoolConfigure(config)
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -151,7 +174,7 @@ func openRuntimeDatabase(ctx context.Context, databaseURL string) (runtimeDataba
 		return nil, ErrStartup
 	}
 	runtimePoolEmit(pool.Stat().MaxConns(), os.Stdout)
-	return &pgxpoolRuntimeDatabase{pool: pool}, nil
+	return &pgxpoolRuntimeDatabase{pool: pool, dbMetrics: dbMetrics}, nil
 }
 
 func listenRuntime(ctx context.Context, address string) (net.Listener, error) {
@@ -187,7 +210,8 @@ func (server *httpRuntimeServer) Close() error {
 }
 
 type pgxpoolRuntimeDatabase struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	dbMetrics *metrics.DBMetrics
 }
 
 func (db *pgxpoolRuntimeDatabase) Ping(ctx context.Context) error {
@@ -253,6 +277,16 @@ func (db *pgxpoolRuntimeDatabase) BusinessPoolStats() metrics.PoolStats {
 		return nil
 	}
 	return db.pool.Stat()
+}
+
+// DatabaseMetrics returns the tracer-owned histograms for the same runtime
+// pool. It is nil unless database timing diagnostics were explicitly enabled,
+// so a normal metrics runtime registers nothing and no tracer was installed.
+func (db *pgxpoolRuntimeDatabase) DatabaseMetrics() *metrics.DBMetrics {
+	if db == nil {
+		return nil
+	}
+	return db.dbMetrics
 }
 
 func parseRuntimeDatabaseConfig(databaseURL string) (*pgxpool.Config, error) {

@@ -141,6 +141,33 @@ python3 tests/benchmark/verify_grafana.py --timeout 90
 
 该脚本用临时容器验证 provisioning，不拉取镜像，结束时只删除本次创建的容器。若 13.2.7 加载失败，先尝试 `--image grafana/grafana:12.4.16`，仍失败则评估改用 V2 看板格式，并记录决策。
 
+### 回看数据库耗时
+
+四组数据库耗时直方图默认关闭，正式五轮 runner 也不继承诊断开关。单独启动隔离 Mock 应用时，将下列变量设在**应用进程**上（端口选择非正式基准使用的空闲回环端口）：
+
+```bash
+export PAYMENT_HUB_METRICS_ADDR=127.0.0.1:19091
+export PAYMENT_HUB_DB_TIMING_DIAGNOSTICS=1
+# 带原有测试库、监听地址与测试凭据启动本地 Payment Hub。
+```
+
+然后运行[独立冒烟或短试跑](payment-create-baseline.md#先独立冒烟或试跑)。无需 Grafana，直接从应用获取累计直方图：
+
+```bash
+curl -fsS http://127.0.0.1:19091/metrics |
+  grep -E '^payment_hub_db_(pool_(acquire|hold)|transaction|commit)_duration_seconds_(bucket|sum|count)'
+```
+
+如果 Prometheus 抓取了这个诊断应用，可在总览的数据库耗时诊断区对齐 HTTP P99 和数据库各阶段的时间窗，再看样本速率：
+
+1. **获取连接变慢**：同时看池使用量、空池等待和建立中的连接，区分排队与建连。长时间未归还的连接只会先体现在使用量，不会立即出现在归还耗时的分布里。
+2. **持有连接和事务一起变慢，COMMIT 稳定**：优先查事务执行路径，结合已有数据库锁等待指标。创建订单、Mock 记账、保存支付观察结果要分开比较。
+3. **COMMIT 变慢**：表示应用观察到提交调用变慢，不等同于 WAL 同步变慢。本批不新增 WAL、等待事件或数据 I/O 采集。
+
+短次冒烟优先在压测前后各保存一次 `/metrics`，对比 `_count` 和 `_bucket` 的增量。Prometheus 每 5 秒抓取一次，极短运行或样本很少时，窗口分位数可能无数据或不稳定。没有开启并采集诊断指标的运行，看板上的对应面板会显示无数据；这些指标不是逐笔明细，也未加入固定 CSV/JSON 导出清单。
+
+改动计时埋点后，可把已迁移的独立回环测试库连接串注入 `PAYMENT_HUB_METRICS_TEST_DATABASE_URL`，运行 `go test ./internal/metrics -run '^TestDBMetricsIntegration$' -count=1 -v`，复核连接池耗尽、事务内行锁和提交失败的计时边界。未设置连接串时此测试跳过。
+
 ## 7. 导出查询结果
 
 逐轮验收时按轮导出（`--round` 只取该轮 `load200` 的 300 秒窗口）：

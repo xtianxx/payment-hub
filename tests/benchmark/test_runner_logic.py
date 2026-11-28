@@ -128,11 +128,13 @@ class FixedPortTest(unittest.TestCase):
             ]))
             runner.prepare_dirs()
             runner.env_dir.mkdir(parents=True, exist_ok=True)
-            runner.create_environment()
+            with mock.patch.dict(os.environ, {"PAYMENT_HUB_DB_TIMING_DIAGNOSTICS": "1"}):
+                runner.create_environment()
             self.assertEqual(runner.pg_port, 55432)
             self.assertEqual(
                 runner.app_env["PAYMENT_HUB_METRICS_ADDR"], "127.0.0.1:9091"
             )
+            self.assertNotIn("PAYMENT_HUB_DB_TIMING_DIAGNOSTICS", runner.app_env)
             compose_env = runner.compose_env_path.read_text(encoding="utf-8")
             self.assertIn("PAYMENT_HUB_TEST_PG_PORT=55432", compose_env)
 

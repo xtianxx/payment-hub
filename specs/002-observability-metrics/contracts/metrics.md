@@ -58,6 +58,21 @@
 | `payment_hub_db_pool_connections_destroyed_max_idle_total` | Counter | 因空闲超时销毁的次数 |
 | `payment_hub_db_pool_connections_destroyed_max_lifetime_total` | Counter | 因寿命到期销毁的次数 |
 
+## 数据库耗时诊断
+
+| 指标 | 类型 | 标签 | 计时口径 |
+|---|---|---|---|
+| `payment_hub_db_pool_acquire_duration_seconds` | Histogram | `result` | 发起连接获取到返回，包含排队及获取路径上的其他工作，不是纯排队耗时 |
+| `payment_hub_db_pool_hold_duration_seconds` | Histogram | — | 成功借到连接至开始归还；仅在归还时产生样本 |
+| `payment_hub_db_transaction_duration_seconds` | Histogram | `operation`、`result` | 拿到连接后开始事务，到提交或回滚结束；不含等待获取连接 |
+| `payment_hub_db_commit_duration_seconds` | Histogram | `operation`、`result` | 应用侧提交调用耗时；包含往返，不等同于 PostgreSQL WAL 同步耗时 |
+
+- Acquire 和 Hold 覆盖共享业务池的常规借还（含查询和事务的隐式借还），不是创建支付路由专属，也可能包含启动检查。判断池饱和时同时看使用中连接、空池等待次数和正在建立的连接。尚未归还的连接不会出现在 Hold 的已完成样本中。
+- 事务和提交按代码操作分组：`register_order`（登记支付订单）、`mock_payment`（Mock 渠道记账）、`save_observation`（保存支付观察结果，创建和查询都可能触发）。不以 HTTP 请求数代替数据库操作样本数。
+- Acquire 的 `result` 为 `ok`、`canceled`、`timeout`、`error`；Commit 另用 `rollback` 表示数据库明确回滚。事务的 `result` 为 `committed`、`rolled_back`、`commit_error`、`rollback_error`、`begin_error`；`begin_error` 仅在已拿到连接但 `BEGIN` 失败时记录。连接获取失败不产生事务样本，提交后延迟执行的清理回滚不重复计数。
+- 仅在显式设置 `PAYMENT_HUB_DB_TIMING_DIAGNOSTICS=1` 且启用 `PAYMENT_HUB_METRICS_ADDR` 时安装埋点；未设置、空值或 `0` 均关闭。其他值、以及开启诊断但未配置监听地址，均拒绝启动。四组直方图共用有限桶（秒）：`0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5`，加上 `+Inf`、`_sum`、`_count`。
+- 看板按滚动窗口显示分位数和样本量。没有样本不显示为零耗时；不同直方图的分位数不能相减。这些指标用于诊断，不进入现有五轮基准的合格判定。
+
 ## Go 运行时与进程指标
 
 | 指标 | 类型 | 说明 |
@@ -287,7 +302,8 @@ sum(rate(pg_stat_bgwriter_checkpoint_write_time_total[1m]))
 - 连接池：12 条固定序列。
 - Go/进程：约 30 条标准序列。
 - PostgreSQL：`stat_database` 约 19 个指标 × 4 个 `datname`，`stat_bgwriter` 约 10 条，自定义锁查询 2 条，共约 90 条。
-- 总量目标：一次运行少于 300 条时间序列（上述上限合计约 294 条）；不得随订单数量增长。
+- 正式基准总量目标不变：一次运行少于 300 条时间序列（上述上限合计约 294 条）；不得随订单数量增长。
+- 按需诊断：新增四组直方图至多 `(4 + 1 + 3×5 + 3×5) × 16 = 560` 条应用序列，仅按固定结果和操作分组；这是新增部分的上界，不计入正式基准预算。
 
 ## 变更规则
 

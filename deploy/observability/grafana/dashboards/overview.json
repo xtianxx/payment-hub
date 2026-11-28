@@ -183,7 +183,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "滚动窗口 P95，按路由拆分；使用 $__rate_interval，与契约查询文档中的 1 分钟窗口口径对应。",
+      "description": "滚动窗口 P95/P99，按 route 拆分；使用 $__rate_interval，与契约查询文档中的 1 分钟窗口口径对应。P95 与 P99 使用同一组 route 标签和窗口，P99 对尾部延迟更敏感；无样本时显示 No data，不按 0 处理。",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -223,12 +223,21 @@
           "editorMode": "code",
           "expr": "histogram_quantile(0.95, sum by (le, route) (rate(payment_hub_http_request_duration_seconds_bucket[$__rate_interval])))",
           "instant": false,
-          "legendFormat": "{{route}}",
+          "legendFormat": "P95 · {{route}}",
           "range": true,
           "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, route) (rate(payment_hub_http_request_duration_seconds_bucket[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "P99 · {{route}}",
+          "range": true,
+          "refId": "B"
         }
       ],
-      "title": "滚动 P95 延迟（按路由）",
+      "title": "滚动 P95/P99 延迟（按路由）",
       "type": "timeseries"
     },
     {
@@ -763,6 +772,415 @@
         "x": 0,
         "y": 43
       },
+      "id": 28,
+      "panels": [],
+      "targets": [],
+      "title": "数据库耗时诊断",
+      "type": "row"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "滚动窗口 P95/P99（$__rate_interval），按 result 拆分连接获取耗时。计时从发起获得到返回，包含排队及获取路径上的其他工作，不是纯排队耗时；样本覆盖共享业务池的常规借还（含查询和事务的隐式借还），不限于创建支付。无样本时显示 No data，不按 0 耗时处理。样本速率见下方“连接池耗时样本速率”；样本很少时 P95/P99 只作参考，不同直方图的分位数不能相减。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "id": 29,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, result) (rate(payment_hub_db_pool_acquire_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "获取 P95 · {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, result) (rate(payment_hub_db_pool_acquire_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "获取 P99 · {{result}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "连接池获取耗时滚动 P95/P99（按结果）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "滚动窗口 P95/P99（$__rate_interval），统计成功借到连接后到开始归还的时间，仅在归还时产生样本；正在使用中的连接不会出现在已完成样本里。无样本时显示 No data，不按 0 耗时处理。样本少时 P95/P99 只作参考，不要与获取等待耗时相减。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "id": 30,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(payment_hub_db_pool_hold_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "持有 P95",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(payment_hub_db_pool_hold_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "持有 P99",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "连接池持有耗时滚动 P95/P99",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "滚动窗口 P95/P99（$__rate_interval），按 operation 与 result 分组，不同 operation 绝不汇总。operation 含义：register_order=登记支付订单，mock_payment=Mock 渠道记账，save_observation=保存支付观察结果；正常压测常见 result=committed，失败回滚会按实际 result 另起线。事务从拿到连接后开始，到提交或回滚结束，不含等待获取连接。无样本时显示 No data，不按 0 耗时处理；一个请求可能产生多个数据库操作，不能用 HTTP 请求数代替样本数。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "id": 31,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, operation, result) (rate(payment_hub_db_transaction_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "事务 P95 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, operation, result) (rate(payment_hub_db_transaction_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "事务 P99 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "事务耗时滚动 P95/P99（按操作与结果）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "滚动窗口 P95/P99（$__rate_interval），按 operation 与 result 分组，不同 operation 绝不汇总。计时为应用侧提交调用耗时，包含往返，不等同于 PostgreSQL WAL 同步耗时；operation 含义同“事务耗时”面板，正常压测常见 result=ok。无样本时显示 No data，不按 0 耗时处理；提交与事务分位数不能相减。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "id": 32,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, operation, result) (rate(payment_hub_db_commit_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "提交 P95 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, operation, result) (rate(payment_hub_db_commit_duration_seconds_bucket{job=\"payment-hub\"}[$__rate_interval])))",
+          "instant": false,
+          "legendFormat": "提交 P99 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "提交耗时滚动 P95/P99（按操作与结果）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒新增的连接池耗时样本数（rate 计数），用于判断上方获取/持有分位数是否有足够样本：获取按 result 拆分，持有无标签。速率为 0 表示窗口内没有新增样本，分位数会显示 No data 或波动，不能当作 0 耗时；一次业务请求可能产生多次借还，样本数不等于 HTTP 请求数。仅用于诊断，不参与基准合格判定。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 60
+      },
+      "id": 33,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum by (result) (rate(payment_hub_db_pool_acquire_duration_seconds_count{job=\"payment-hub\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "获取 · {{result}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum(rate(payment_hub_db_pool_hold_duration_seconds_count{job=\"payment-hub\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "持有",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "连接池耗时样本速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒新增的事务耗时样本数，按 operation 与 result 拆分，只反映样本量，不表示耗时。用于判断上方事务 P95/P99 是否有足够样本：样本速率为 0 或缺失时，分位数显示 No data 或不可靠，不能当作 0 耗时。创建和查询都可能触发 save_observation，样本数不能直接用 HTTP 请求数推算。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 60
+      },
+      "id": 34,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum by (operation, result) (rate(payment_hub_db_transaction_duration_seconds_count{job=\"payment-hub\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "事务 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "事务耗时样本速率（按操作与结果）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "每秒新增的提交耗时样本数，按 operation 与 result 拆分，只反映样本量，不表示耗时。用于判断上方提交 P95/P99 是否有足够样本：样本速率为 0 或缺失时，分位数显示 No data 或不可靠，不能当作 0 耗时。提交样本数与事务样本数应能相互对照，但不要用两者差值推断提交阶段耗时。",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 60
+      },
+      "id": 35,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "Prometheus",
+          "editorMode": "code",
+          "expr": "sum by (operation, result) (rate(payment_hub_db_commit_duration_seconds_count{job=\"payment-hub\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "提交 · {{operation}} · {{result}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "提交耗时样本速率（按操作与结果）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 68
+      },
       "id": 11,
       "panels": [],
       "targets": [],
@@ -790,7 +1208,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 44
+        "y": 69
       },
       "id": 12,
       "options": {
@@ -840,7 +1258,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 44
+        "y": 69
       },
       "id": 13,
       "options": {
@@ -891,7 +1309,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 44
+        "y": 69
       },
       "id": 14,
       "options": {
@@ -941,7 +1359,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 52
+        "y": 77
       },
       "id": 15,
       "options": {
@@ -991,7 +1409,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 52
+        "y": 77
       },
       "id": 16,
       "options": {
@@ -1026,7 +1444,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 60
+        "y": 85
       },
       "id": 17,
       "panels": [],
@@ -1077,7 +1495,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 61
+        "y": 86
       },
       "id": 18,
       "options": {
@@ -1151,7 +1569,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 61
+        "y": 86
       },
       "id": 19,
       "options": {
@@ -1225,7 +1643,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 61
+        "y": 86
       },
       "id": 20,
       "options": {

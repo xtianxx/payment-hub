@@ -62,6 +62,20 @@ func waitForMetricsBody(t *testing.T, address string) string {
 }
 
 func TestRunWithMetricsListener(t *testing.T) {
+	t.Run("metrics_only_does_not_instrument_database", func(t *testing.T) {
+		testRunWithMetricsListener(t, "", false)
+	})
+	t.Run("zero_diagnostics_does_not_instrument_database", func(t *testing.T) {
+		testRunWithMetricsListener(t, "0", false)
+	})
+	t.Run("explicit_diagnostics_instruments_database", func(t *testing.T) {
+		testRunWithMetricsListener(t, "1", true)
+	})
+}
+
+func testRunWithMetricsListener(t *testing.T, diagnostics string, wantInstrumented bool) {
+	t.Helper()
+	lifecycleTestClearPGEnv(t)
 	businessListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen business: %v", err)
@@ -75,9 +89,14 @@ func TestRunWithMetricsListener(t *testing.T) {
 
 	values := lifecycleTestBaseValues()
 	values[metricsAddrEnvName] = "127.0.0.1:19091"
+	if diagnostics != "" {
+		values[dbTimingDiagnosticsEnvName] = diagnostics
+	}
 	db := newLifecycleTestDB()
+	instrumented := false
 	deps := runtimeDeps{
-		openDatabase: func(context.Context, string) (runtimeDatabase, error) {
+		openDatabase: func(ctx context.Context, _ string) (runtimeDatabase, error) {
+			instrumented = databaseInstrumentationEnabled(ctx)
 			return db, nil
 		},
 		listen: func(_ context.Context, address string) (net.Listener, error) {
@@ -109,6 +128,9 @@ func TestRunWithMetricsListener(t *testing.T) {
 	cancel()
 	if err := lifecycleTestWaitError(t, result, 2*time.Second); err != nil {
 		t.Fatalf("runWith returned %v, want nil", err)
+	}
+	if instrumented != wantInstrumented {
+		t.Fatalf("database instrumentation marker = %v, want %v", instrumented, wantInstrumented)
 	}
 	closed := make(chan error, 1)
 	go func() {
