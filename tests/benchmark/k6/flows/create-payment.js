@@ -73,9 +73,12 @@ export function createPaymentIteration({ baseUrl, apiKey, stage, orderPrefix }) 
     if (!business) businessFail.add(1, { stage });
   }
   if (hasIssues) issues.add(1, { stage });
-  if (res.error_code === 1050 || (res.error && String(res.error).toLowerCase().includes('timeout'))) {
+  const timeoutHit = res.error_code === 1050 ||
+    (res.error && String(res.error).toLowerCase().includes('timeout'));
+  const transportHit = !timeoutHit && !!res.error;
+  if (timeoutHit) {
     timeout.add(1, { stage });
-  } else if (res.error) {
+  } else if (transportHit) {
     transport.add(1, { stage, error_code: String(res.error_code || 'unknown') });
   }
   if (!business) {
@@ -94,6 +97,27 @@ export function createPaymentIteration({ baseUrl, apiKey, stage, orderPrefix }) 
     'no issues': () => !hasIssues,
     'amount is 100 CNY': () => moneyOK,
   }, { stage });
+
+  // Structured return used by the stress entry's per-stage metrics. The formal
+  // and smoke/trial entries ignore it, so their behavior is unchanged.
+  return {
+    order_no: orderNo,
+    sequence: seq,
+    status: res.status,
+    response_received: res.status !== 0,
+    business_ok: business,
+    has_issues: hasIssues,
+    payment_result: payment && payment.result ? payment.result : null,
+    timeout: timeoutHit,
+    transport_error: transportHit,
+    status_5xx: res.status >= 500,
+    status_4xx: res.status >= 400 && res.status < 500,
+    status_other: res.status !== 0 && res.status !== 201 && !(res.status >= 400),
+    request_id: parsed && parsed.request_id ? parsed.request_id : null,
+    duration_ms: res.timings && typeof res.timings.duration === 'number'
+      ? res.timings.duration
+      : null,
+  };
 }
 
 // Strict correctness gates for independent runs. These intentionally include
