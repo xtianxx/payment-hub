@@ -213,7 +213,8 @@ tests/benchmark/run-k6.sh correctness --scenario same_order_amount_conflict \
   --migrate-image payment-hub-migrate:load-local
 ```
 
-`correctness` 是唯一子命令；未知子命令立即退出 2。完整参数以
+以上三个场景使用 `correctness`；渠道答复丢失使用第 10 节的 `recovery`。
+未知子命令立即退出 2。完整参数以
 `tests/benchmark/run-k6.sh --help` 为准，README 不重复维护第二份参数表。
 
 运行顺序固定：环境准备 → 迁移 → 应用就绪 → 按场景计划依次执行阶段 → 每阶段只读审计 → 最终只读审计 → 清理。第一阶段失败时后续阶段不会启动。
@@ -302,10 +303,42 @@ python3 -B -m unittest discover \
 - SIGTERM 由入口转换为中断退出，`main` 的 `finally` 仍停止 app/k6、删除迁移容器并执行 `compose down -v`；SIGINT 保持 130。
 - 证据中的样本只保留有限条；完整逐单差异需要结合 `records.json`、`db.json` 和 `audit.json` 的计数判断。
 
-## 10. 本批验收记录
+## 10. k6 回复丢失恢复（Go 集成测试宿主驱动）
+
+`recovery` 子命令验证 Mock 提交答复丢失后的恢复语义，不判定性能。它复用本目录
+的隔离建库/迁移/清理生命周期；真实应用由 `tests/k6_recovery_test.go` 启动和控制，
+k6 只作为受控 HTTP 客户端。第二轮使用**两个真实应用实例共享同一隔离 PostgreSQL**：
+目标应用 test mode on + 私有 UDS observer；背景应用 test mode off、独立回环地址、
+独立接入方和生成凭据。两者不是同一实例，也不声称同实例并发或跨实例事务隔离。
+
+```bash
+tests/benchmark/run-k6.sh recovery \
+  --migrate-image payment-hub-migrate:load-local \
+  --cache-dir /tmp/opencode/payment-hub-k6-recovery-cache \
+  --rounds 2
+```
+
+- 第一轮：单目标单在真实 Mock COMMIT 后隐藏答复 → 201 UNKNOWN +
+  `MOCK_RESULT_UNCONFIRMED`；同参 POST 原单 200 UNKNOWN；GET 原单号 200
+  SUCCEEDED；付款调用 1、查证 1、渠道交易 1，DB 恰为首次 `PAYMENT KEEP_UNKNOWN`
+  与查单 `QUERY ACCEPT_CONFIRMATION` 两条记录，重放不写记录。
+- 第二轮：另一目标单先在目标应用形成 UNKNOWN，再让背景应用以 200 个不同新订单/秒
+  × 30s（精确 6000 笔）运行；目标应用只在该实际背景窗口内收到同参重放和查单。
+  目标 observer 严格封口 payment=1/query=1；背景 6000 笔由独立 HTTP/DB 对账，
+  订单号与金额按 `背景前缀 + seq`、`AMOUNTS[seq % len]` 独立推导，并核对 HTTP
+  amount/currency/business_order_no；首轮失败不启动第二轮。
+- `--rounds 1` 只跑第一轮，供聚焦小样；完整两轮由负责人最终执行。
+- 正常路径停止两个应用；SIGTERM/SIGINT/超时路径由外层入口按恢复 run ID 清理两个
+  应用与 k6，再回收 go test 进程组；仍有残留时记录清理提示，不宣称完整清理。
+  SIGKILL 或宿主强制终止不保证该中断清理。
+- 该路径使用 `k6correctness` 构建标签，不进入既有 `go test -tags=integration`
+  与 `check.sh db` 的默认范围；入口失败关闭，缺少迁移镜像、k6 v2.4.0 或隔离
+  数据库时不会降级连接现有业务库。
+
+## 11. 本批验收记录
 
 2026-11-29 在本地 k6 v2.4.0、真实应用进程和隔离 PostgreSQL 上执行以下场景。
-三次入口均退出 0，审计和资源清理通过。运行 ID 用于关联仓库外的原始证据；
+四次入口均退出 0，审计和资源清理通过。运行 ID 用于关联仓库外的原始证据；
 证据不入库，重新运行会生成新的 ID。
 
 | 场景 | 运行 ID | 已验证 |
@@ -313,6 +346,10 @@ python3 -B -m unittest discover \
 | `correctness --scenario distinct_orders` | `005d2c180fc1` | 50/200 RPS 各 30 秒，分别 1,500/6,000 笔 `201`；计划、HTTP、订单、渠道交易和结果记录逐单一致。 |
 | `correctness --scenario same_order_concurrency` | `6669ed339e49` | 20 组小批量、150 组叠加 200 RPS × 30 秒背景；每组一个 `201`、一个 `200`，同一支付 ID，只产生一笔渠道交易；6,000 笔背景订单对账通过。 |
 | `correctness --scenario same_order_amount_conflict` | `1740884a51de` | 同样的两阶段调度；170 组均为一个 `201`、一个 `409 PAYMENT_CONFLICT`。两种测试金额分别胜出 96/74 次，持久化金额逐笔等于胜出请求的原始金额；6,000 笔背景订单对账通过。 |
+| `recovery --rounds 2` | `feddb4744dc0723b6b9f7ac2f8a485de` | 单笔与带背景两轮均通过。观察器确认每轮目标单各一次付款、一次查证；背景 6,000 笔逐单一致，目标单重试和查单实际发生在背景窗口内。 |
 
 同单同参与冲突的背景请求、探针均发往**同一应用实例**；但没有用屏障证明首单
-放行之前重试已返回。未执行 350/400 RPS 或正式五轮基准。
+放行之前重试已返回。`recovery` 的故障在背景开始前注入，背景与恢复请求由**不同应用
+实例**处理、共享隔离 PostgreSQL；它没有验证高并发中注入故障、同实例恢复，或
+客户端没收到 HTTP 响应后的恢复。未执行跨接入方 HTTP 查单隔离、真实负载下的中断
+清理演练、350/400 RPS 或正式五轮基准。
