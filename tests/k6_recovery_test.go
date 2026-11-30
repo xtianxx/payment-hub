@@ -983,6 +983,15 @@ type k6RecoveryBackgroundAudit struct {
 func k6RecoveryRequireBackgroundFacts(t *testing.T, pool *pgxpool.Pool, clientID, backgroundPrefix string, records []k6RecoveryRecord) k6RecoveryBackgroundAudit {
 	t.Helper()
 	orders, mocks, handling := k6RecoveryLoadFacts(t, pool, clientID)
+	return k6RecoveryRequireBackgroundFactsFrom(t, orders, mocks, handling, backgroundPrefix, records)
+}
+
+// k6RecoveryRequireBackgroundFactsFrom applies the strict background audit to
+// already-loaded facts. Callers that intentionally share one client between a
+// target and the background can remove the target rows before calling this
+// helper; the expected background set is still derived only from the plan.
+func k6RecoveryRequireBackgroundFactsFrom(t *testing.T, orders map[string]k6RecoveryOrderFact, mocks map[string]k6RecoveryMockFact, handling map[string][]us3Record, backgroundPrefix string, records []k6RecoveryRecord) k6RecoveryBackgroundAudit {
+	t.Helper()
 	expected := k6RecoveryRecordsByRole(records, "background")
 	if len(expected) != k6RecoveryBackgroundPlan {
 		t.Fatalf("k6 recovery background HTTP record count mismatch: %d", len(expected))

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,25 @@ class ArgsTest(unittest.TestCase):
         self.assertEqual(runner_args.scenario, "distinct_orders")
         self.assertEqual(runner_args.migrate_image, "local/migrate:test")
 
+    def test_scenario_defaults_to_reply_loss_and_accepts_client_loss(self) -> None:
+        args = run_k6_recovery.parse_args(["--migrate-image", "local/migrate:test"])
+        self.assertEqual(args.scenario, run_k6_recovery.SCENARIO_REPLY_LOSS)
+        args = run_k6_recovery.parse_args([
+            "--migrate-image", "local/migrate:test",
+            "--scenario", run_k6_recovery.SCENARIO_CLIENT_REPLY_LOSS,
+        ])
+        self.assertEqual(
+            run_k6_recovery.GO_TEST_NAMES[args.scenario],
+            (
+                "TestK6ClientReplyLossCorrectness",
+                "TestK6ClientReplyLossK6OrderMillisecondBoundary",
+            ),
+        )
+        with self.assertRaises(SystemExit):
+            run_k6_recovery.parse_args([
+                "--migrate-image", "local/migrate:test", "--scenario", "unknown",
+            ])
+
 
 class CacheTest(unittest.TestCase):
     def test_cache_outside_repository_creates_layout(self) -> None:
@@ -79,11 +100,13 @@ class GoEnvTest(unittest.TestCase):
             )
             args = argparse.Namespace(
                 gomodcache=str(gomod), gopath=str(gopath), rounds="1",
+                scenario=run_k6_recovery.SCENARIO_CLIENT_REPLY_LOSS,
             )
             env = run_k6_recovery.build_go_env(runner, args, cache)
             self.assertEqual(env["PAYMENT_HUB_TEST_RUN_ID"], "a" * 32)
             self.assertEqual(env["PAYMENT_HUB_TEST_DATABASE_URL"], runner.app_dsn)
             self.assertEqual(env["PAYMENT_HUB_K6_ROUNDS"], "1")
+            self.assertNotIn("PAYMENT_HUB_K6_SCENARIO", env)
             self.assertEqual(env["PAYMENT_HUB_K6"], "/usr/bin/k6")
             self.assertEqual(env["GOMODCACHE"], str(gomod))
             self.assertEqual(env["GOPATH"], str(gopath))
@@ -92,6 +115,109 @@ class GoEnvTest(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(base, ignore_errors=True)
+
+
+class ShellScenarioGuardTest(unittest.TestCase):
+    def test_public_subcommands_pin_their_scenario(self) -> None:
+        script = run_k6_recovery.REPO / "tests" / "benchmark" / "run-k6.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "argv.txt"
+            stub = Path(tmp) / "python3"
+            stub.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=str(tmp) + os.pathsep + os.environ.get("PATH", ""),
+                CAPTURE=str(capture),
+            )
+            for subcommand, pinned in (("client-loss", True), ("recovery", False)):
+                with self.subTest(subcommand=subcommand):
+                    proc = subprocess.run(
+                        [
+                            "/bin/bash", str(script), subcommand,
+                            "--migrate-image", "local/migrate:test",
+                        ],
+                        cwd=str(run_k6_recovery.REPO),
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    argv = capture.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(argv[0], "-B")
+                    self.assertTrue(
+                        argv[1].endswith("correctness/run_k6_recovery.py"), argv
+                    )
+                    if pinned:
+                        self.assertEqual(
+                            argv[2:4],
+                            ["--scenario", run_k6_recovery.SCENARIO_CLIENT_REPLY_LOSS],
+                        )
+                    else:
+                        self.assertNotIn("--scenario", argv)
+
+    def test_public_subcommands_reject_manual_scenario(self) -> None:
+        script = run_k6_recovery.REPO / "tests" / "benchmark" / "run-k6.sh"
+        base_args = ["--migrate-image", "local/migrate:test"]
+        cases = []
+        for subcommand in ("recovery", "client-loss"):
+            for option in ("--scenario", "--scen", "--s", "--scenari"):
+                cases.append([subcommand, option, "reply_loss", *base_args])
+            for option in (
+                "--scenario=reply_loss", "--scen=reply_loss",
+                "--s=reply_loss", "--scenari=reply_loss",
+            ):
+                cases.append([subcommand, option, *base_args])
+            cases.append([subcommand, "--", "--scenario", "reply_loss", *base_args])
+        for args in cases:
+            proc = subprocess.run(
+                ["/bin/bash", str(script), *args],
+                cwd=str(run_k6_recovery.REPO),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode, 2,
+                f"args={args} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+            self.assertIn("不接受 --scenario", proc.stderr, args)
+
+
+class GoTestLogTest(unittest.TestCase):
+    def test_missing_pass_line_is_reported(self) -> None:
+        names = (
+            "TestK6ClientReplyLossCorrectness",
+            "TestK6ClientReplyLossK6OrderMillisecondBoundary",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "go-test.log"
+            log.write_text(
+                "=== RUN   TestK6ClientReplyLossCorrectness\n"
+                "--- PASS: TestK6ClientReplyLossCorrectness (12.34s)\n"
+                "    --- PASS: TestK6ClientReplyLossCorrectness/background (1.00s)\n"
+                "PASS\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                run_k6_recovery.missing_go_test_passes(log, names),
+                ["TestK6ClientReplyLossK6OrderMillisecondBoundary"],
+            )
+            self.assertEqual(
+                run_k6_recovery.missing_go_test_passes(log, names[:1]), []
+            )
+            log.write_text(
+                "testing: warning: no tests to run\n", encoding="utf-8"
+            )
+            self.assertEqual(run_k6_recovery.missing_go_test_passes(log, names), list(names))
 
 
 if __name__ == "__main__":

@@ -213,9 +213,9 @@ tests/benchmark/run-k6.sh correctness --scenario same_order_amount_conflict \
   --migrate-image payment-hub-migrate:load-local
 ```
 
-以上三个场景使用 `correctness`；渠道答复丢失使用第 10 节的 `recovery`。
-未知子命令立即退出 2。完整参数以
-`tests/benchmark/run-k6.sh --help` 为准，README 不重复维护第二份参数表。
+以上三个场景使用 `correctness`；渠道答复丢失使用第 10 节的 `recovery`；
+客户端 HTTP 响应丢失使用第 12 节的 `client-loss`。未知子命令立即退出 2。
+完整参数以 `tests/benchmark/run-k6.sh --help` 为准，README 不重复维护第二份参数表。
 
 运行顺序固定：环境准备 → 迁移 → 应用就绪 → 按场景计划依次执行阶段 → 每阶段只读审计 → 最终只读审计 → 清理。第一阶段失败时后续阶段不会启动。
 
@@ -353,3 +353,59 @@ tests/benchmark/run-k6.sh recovery \
 实例**处理、共享隔离 PostgreSQL；它没有验证高并发中注入故障、同实例恢复，或
 客户端没收到 HTTP 响应后的恢复。未执行跨接入方 HTTP 查单隔离、真实负载下的中断
 清理演练、350/400 RPS 或正式五轮基准。
+
+## 12. 客户端 HTTP 响应丢失（`client-loss`）
+
+`client-loss` 验证的是“服务端已经提交成功、客户端却没有收到任何 HTTP 响应”的
+恢复语义，与第 10 节“Mock 提交答复丢失、服务端认为 UNKNOWN”不同。它同样复用
+本目录的一次性 PostgreSQL/迁移/清理生命周期，k6 只作为受控客户端；真实应用组件
+由 `tests/k6_client_reply_loss_test.go` 在 Go 测试进程内组装：
+
+- `httpapi.NewRouterWithPayments` + `postgres.NewStore` + `payment.Submitter` +
+  `payment.QueryService` + `mock.Channel`，参照 `internal/app/business.go` 的真实
+  组件关系，不使用部署二进制，也不声称 runtime wiring 验收；
+- 一个测试专用的 `mock.Channel` 委托计数器按 `PlatformReferenceID`（支付订单 ID）
+  记录每次 `Pay` 调用。数据库渠道交易行数不作为调用次数证据；
+- 本地代理只接受固定 `127.0.0.1` 上游、不跟随重定向、不记录 Authorization。
+  对目标首单，代理先完整读取上游真实 201 SUCCEEDED，保留脱敏字段和摘要，然后
+  不向 k6 写任何响应字节并以连接重置关闭。非 201 响应和目标之外的订单不吞；
+  只有第一笔目标 201 被吞，同单同参重试和查单直通。代理证据的 method/path/
+  content-type 只记录固定白名单或 `OTHER`，不记录任意请求路径或响应头原文；
+  查询参数仍不进入证据。代理内部用同一高精度时钟证明
+  `first.response_at <= retry.started_at`，k6 侧只用自身毫秒时间检查请求顺序，
+  不混用两种精度；
+- 第一轮单笔：k6 必须观察到 `status=0` 的真实连接重置（不是 HTTP 响应、不是
+  超时），随后同单同参 POST 返回 200 SUCCEEDED 同一支付 ID，GET 返回 200
+  SUCCEEDED；数据库严格校验目标订单、唯一渠道交易、唯一 `PAYMENT
+  ACCEPT_CONFIRMATION` 记录及其首次 request_id/证据；
+- 第二轮：单笔轮与背景轮复用同一个真实应用 HTTP/支付组件实例；背景轮在同一
+  实例内同时接收 200 个不同新订单/秒 × 30s（精确 6000 笔）与目标探针；目标
+  故障、重试、查单的 k6 起止时间必须落在实际背景请求窗口内，并由窗口前、
+  窗口后的真实背景记录包围；重叠条数只写入证据
+  （`background_overlapping_records`），不作为成败条件。背景逐单 HTTP/DB/渠道/处理记录仍复用第 10
+  节的严格集合审计；所有 6000+1 个订单的 Mock `Pay` 调用各自精确为 1，目标为 1；
+- `--rounds 1` 只跑单笔轮；第一轮失败不启动第二轮。完整 k6+PostgreSQL 运行由
+  负责人执行，不进入默认 `go test -tags=integration` 或正式基准。
+- 入口除退出码外还要求 `go-test.log` 出现每个预期顶层测试的 `--- PASS: <测试名>`；
+  `go test -run` 无匹配时仍以 0 退出，不能据此记通过。
+
+```bash
+tests/benchmark/run-k6.sh client-loss \
+  --migrate-image payment-hub-migrate:load-local \
+  --cache-dir /tmp/opencode/payment-hub-k6-recovery-cache \
+  --rounds 2
+```
+
+公开 shell 子命令 `recovery` 固定 `reply_loss`、`client-loss` 固定
+`client_reply_loss`，两者都会拒绝手工 `--scenario`（包括 argparse 前缀缩写和
+`--scenario=...`）。Python 直调 `run_k6_recovery.py` 仍保留 `--scenario`，
+默认 `reply_loss`，主要用于显式内部调用。
+
+入口仍固定为 `tests/benchmark/run-k6.sh`；`recovery` 子命令和默认参数行为保持
+不变。代理/验收护栏（非 201 不吞、只吞一次、重试放行、零字节断连、不跟随
+重定向、拒绝非环回上游）可通过以下聚焦测试单独运行，不需要 Docker、PostgreSQL
+或 k6：
+
+```bash
+go test -mod=readonly -run '^TestClientReplyLossProxy' -count=1 -v ./tests
+```
