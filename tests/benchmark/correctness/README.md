@@ -35,6 +35,7 @@ tests/benchmark/correctness/
 
 - 背景和探针在 `mixed` 中两个 k6 场景同时启动；背景 200 RPS 不含探针，聚合约 210 个 POST/秒。它不是性能基准，不设延迟/吞吐阈值。全运行计划 6170 个订单、6340 个 POST；mixed 阶段 6300 个 POST/30s。
 - 探针每对通过 `http.batch` 同时发送两个相同订单、相同金额和币种的 POST；只证明 k6 客户端并发发送，不声称服务端每对请求实际在支付入口重叠；入口屏障由独立测试另做。
+- 入口屏障的确定性补充在 `tests/us2_concurrency_test.go` 的 `TestUS2Concurrency/retry_before_release`：首单在 `REGISTERED` 提交后持握，同单同参重试在放行前完整收到并核验为 `200 UNKNOWN`，随后首单 `201 SUCCEEDED`、`GET` 以同一支付 ID 返回 `SUCCEEDED` 且真实 Mock 恰一次；该子测试只补因果顺序，不替代 k6 的分布统计。该确定性复用路径要求响应不带 issue（不出现 `MOCK_RESULT_UNCONFIRMED`）。它有意不写入 `us2.json` 的固定场景报告，结果以顶层测试结果和 `scenarios/us2/retry_before_release` 下的独立产物为准；持握耗时在放行前记录，超过首单注册预算时以持握耗时断言失败（更长的卡顿会先触发屏障超时）。
 - 每对必须恰有一个 201、一个 200；两个响应同 `payment_id`，各自 `request_id` 唯一。201 必须 `SUCCEEDED`；200 允许 `SUCCEEDED` 或 `UNKNOWN`（可带受控的 `MOCK_RESULT_UNCONFIRMED`）。UNKNOWN 不要求必现，审计记录分布。
 - 每个订单最终 DB 只有一笔订单、一笔 Mock 交易和正确的创建确认记录；本轮成功事实下不允许额外渠道/处理记录。额外交易会被只读 SQL 全表检查捕获。
 - 审计分别校验 warmup、background、probe 的起发/完成/请求计数和 dropped；混合阶段另用逐迭代时间戳证明 background 与 probe 实际时间窗重叠，并证明 warmup 早于 mixed。不使用合计掩盖任一角色缺失。
