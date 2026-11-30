@@ -150,7 +150,8 @@ if [[ -n "$unformatted" ]]; then
 fi'''
 CI_VET_RUN = """set -euo pipefail
 go vet -mod=readonly -p=1 ./...
-go vet -mod=readonly -p=1 -tags=integration ./..."""
+go vet -mod=readonly -p=1 -tags=integration ./...
+go vet -mod=readonly -p=1 -tags=integration,k6correctness ./..."""
 CI_BUILD_RUN = """set -euo pipefail
 go build -mod=readonly -p=1 ./..."""
 CI_METADATA_RUN = r'''set -euo pipefail
