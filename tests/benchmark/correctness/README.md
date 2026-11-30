@@ -1,4 +1,4 @@
-# 创建支付正确性 k6 测试（首版 distinct_orders）
+# 创建支付正确性 k6 测试（distinct_orders / same_order_concurrency / same_order_amount_conflict）
 
 本目录回答的问题是：**在固定到达率下，创建支付的计划、HTTP 201 响应和数据库事实是否逐单严格一致？** 它不是性能基准，不产出容量、P95/P99 或性能回归结论，也不启动 Stress、五轮基准、CPU 掩码或监控栈。
 
@@ -13,7 +13,7 @@ tests/benchmark/correctness/
 
 ## 1. 固定协议
 
-首版场景为 `scenario=distinct_orders`：
+### 1.1 `distinct_orders`
 
 | 阶段 | 到达率 | 时长 | 计划订单数 |
 |---|---:|---:|---:|
@@ -26,6 +26,33 @@ tests/benchmark/correctness/
 - 第一档 1500 笔全部通过严格审计后，才启动第二档；任何一档未通过就停止，不补跑、不重试。
 - 不使用 k6 thresholds 代替业务判定。k6 正常退出只表示脚本执行结束；通过与否由场景审计按精确集合决定。
 
+### 1.2 `same_order_concurrency`（同单同参）
+
+| 阶段 | 内容 | 时长 | 计划量 |
+|---|---|---|---:|
+| `pair_warmup` | 5 对/秒的同单同参 `http.batch` | 4s | 20 对（40 POST） |
+| `mixed` | 背景 200 个不同订单 POST/秒 + 探针 5 对/秒 | 30s | 6000 个背景订单 + 150 对（300 POST） |
+
+- 背景和探针在 `mixed` 中两个 k6 场景同时启动；背景 200 RPS 不含探针，聚合约 210 个 POST/秒。它不是性能基准，不设延迟/吞吐阈值。全运行计划 6170 个订单、6340 个 POST；mixed 阶段 6300 个 POST/30s。
+- 探针每对通过 `http.batch` 同时发送两个相同订单、相同金额和币种的 POST；只证明 k6 客户端并发发送，不声称服务端每对请求实际在支付入口重叠；入口屏障由独立测试另做。
+- 每对必须恰有一个 201、一个 200；两个响应同 `payment_id`，各自 `request_id` 唯一。201 必须 `SUCCEEDED`；200 允许 `SUCCEEDED` 或 `UNKNOWN`（可带受控的 `MOCK_RESULT_UNCONFIRMED`）。UNKNOWN 不要求必现，审计记录分布。
+- 每个订单最终 DB 只有一笔订单、一笔 Mock 交易和正确的创建确认记录；本轮成功事实下不允许额外渠道/处理记录。额外交易会被只读 SQL 全表检查捕获。
+- 审计分别校验 warmup、background、probe 的起发/完成/请求计数和 dropped；混合阶段另用逐迭代时间戳证明 background 与 probe 实际时间窗重叠，并证明 warmup 早于 mixed。不使用合计掩盖任一角色缺失。
+
+### 1.3 `same_order_amount_conflict`（同单不同金额）
+
+| 阶段 | 内容 | 时长 | 计划量 |
+|---|---|---|---:|
+| `pair_warmup` | 5 对/秒的 100/200 CNY 同单冲突 `http.batch` | 4s | 20 对（40 POST） |
+| `mixed` | 背景 200 个不同订单 POST/秒 + 探针 5 对/秒 | 30s | 6000 个背景订单 + 150 对（300 POST） |
+
+- 与同参场景共享同一套阶段、角色计数、受控记录、时间窗和创建投影代码；只通过显式注册把每对两个槽位的金额固定为 `100`/`200`，并按 `seq` 奇偶交替槽位，不预设赢家。
+- 每对同一订单号、同一币种（`CNY`）、两个不同金额，用 `http.batch` 同时发送；只证明 k6 客户端并发，不声称服务端支付入口实际重叠。
+- 每对必须恰好一个 `201` 和一个 `409`。`201` 必须 `SUCCEEDED`、无 `issues`、`Location` 正确、金额等于该 201 槽位的计划金额；`409` 必须是 `request_id` 加 `error` 包装，`error.code` 恰好为 `PAYMENT_CONFLICT`，无 `payment`、无 `issues`、无 `Location`，不记录 `message` 原文。
+- 每个响应 `request_id` 必须是独立 UUIDv4；201 的 `payment_id` 必须唯一。所有计划订单最终只有一条订单、一条 Mock 渠道交易和一条 `ACCEPT_CONFIRMATION` 处理记录；预期 409 不计异常，但任何额外渠道/处理记录都失败。
+- 审计只从计划读取 201 对应槽位的金额，**绝不从响应反推赢家金额**。不要求两个金额都至少获胜一次；报告中的 `http_409`、`winner_amounts` 和 `winner_slots` 只展示实际分布。至少用确定性夹具证明 slot 0 和 slot 1 任一都可胜出，避免审计硬编码赢家。
+- 该场景同样不是性能基准，不设延迟/吞吐阈值；第一阶段失败时不会启动 `mixed`。
+
 ## 2. 目录结构与扩展方式
 
 ```text
@@ -34,17 +61,25 @@ tests/benchmark/correctness/
 ├── run_correctness.py                 # 编排：环境、阶段迭代、审计、清理
 ├── test_run_correctness.py            # 编排器/入口/信号聚焦测试
 └── scenarios/
-    └── distinct_orders/
-        ├── spec.py                    # 场景常量、计划生成、k6 参数
-        ├── scenario.js                # k6 逐迭代请求与受控记录
-        ├── audit.sql                  # 三张业务表的全量只读快照
-        ├── audit.py                   # 计划/HTTP/DB 严格比较
-        ├── fixtures.py                # 确定性测试夹具
-        ├── test_audit.py              # 纯函数反例
-        └── test_audit_db.py           # 一次性真实 PostgreSQL 反例
+    ├── distinct_orders/
+    │   ├── spec.py                    # 场景常量、计划生成、k6 参数
+    │   ├── scenario.js                # k6 逐迭代请求与受控记录
+    │   ├── audit.sql                  # 三张业务表的全量只读快照
+    │   ├── audit.py                   # 计划/HTTP/DB 严格比较
+    │   ├── fixtures.py                # 确定性测试夹具
+    │   ├── test_audit.py              # 纯函数反例
+    │   └── test_audit_db.py           # 一次性真实 PostgreSQL 反例
+    └── same_order_concurrency/
+        ├── spec.py                    # 并发场景计划与 k6 参数
+        ├── spec_conflict.py           # 同单冲突薄注册：只固定场景 ID/模式/金额
+        ├── scenario.js                # batch/背景混合、受控记录（两个同单场景共用）
+        ├── audit.py                   # 组层 + 创建投影复用严格审计（两个同单场景共用）
+        ├── fixtures.py                # 确定性夹具（同参/冲突两种模式）
+        ├── test_audit.py              # 同参：201/200、缺失、额外交易、UNKNOWN、时间窗反例
+        └── test_audit_amount_conflict.py  # 冲突：201/409、槽位金额、双 201、混合包装反例
 ```
 
-首版**不做目录扫描或动态加载**。场景在 `run_correctness.py` 顶部显式导入并在 `SCENARIOS` 注册；新增场景必须显式添加导入和注册项，并提供该场景的 `spec.py`（计划生成与 k6 参数）和 `audit.py`。公共编排只按计划的阶段列表迭代，失败即停止，不硬编码币种、金额、前缀或阶段数量。
+**不做目录扫描或动态加载**。三个场景都在 `run_correctness.py` 顶部显式导入并在 `SCENARIOS` 注册；新增场景必须显式添加导入和注册项，并提供该场景的 `spec.py`（计划生成与 k6 参数）和 `audit.py`。公共编排只按计划的阶段列表迭代，失败即停止，不硬编码币种、金额、前缀或阶段数量。两个同单场景复用 `distinct_orders/audit.sql` 和其严格 DB/渠道/处理记录审计，只新增组层和创建证据投影；冲突场景的 `spec_conflict.py` 只做薄注册，不复制 `scenario.js`/`audit.py`/`fixtures.py`。
 
 维护 seam：
 
@@ -60,7 +95,7 @@ tests/benchmark/correctness/
 - **计划**：`rate × duration_s`，首档 1500、第二档 6000。
 - **起发**：k6 自定义计数器 `payment_iteration_started` 的计数。
 - **完成**：k6 自定义计数器 `payment_iteration_completed` 的计数。
-- **HTTP 请求**：k6 `http_reqs` 计数；一迭代一笔时它必须等于计划数。
+- **HTTP 请求**：k6 `http_reqs` 计数；distinct_orders 一迭代一笔时等于计划数，两个同单场景按每对 2 个 POST 加背景 1 个 POST 分别核对。
 - **调度缺失**：`dropped_iterations` 大于 0，或起发数小于计划数。
 - `dropped_iterations` 在 k6 v2.4.0 零丢弃时可能缺省；只有起发、完成、逐单记录数和调度边界都精确可解释时才允许推断为零。否则按缺失指标失败。
 
@@ -70,7 +105,7 @@ k6 的 `constant-arrival-rate` 在 `duration` 边界或调度追赶时可能多�
 
 ### 3.2 HTTP 逐单检查
 
-每个计划订单必须恰好有一条 201 响应记录，并满足：
+`distinct_orders` 和 `same_order_concurrency` 中每个计划订单必须恰好有一条 201 响应记录；`same_order_amount_conflict` 每对另有一条 409，见下文。201 记录必须满足：
 
 - `business_order_no` 与计划完全一致；
 - `payment.amount` 等于该序号的计划金额，`payment.currency = CNY`；
@@ -80,6 +115,14 @@ k6 的 `constant-arrival-rate` 在 `duration` 边界或调度追赶时可能多�
 - 响应 JSON 可解析，且每迭代只有一行受控记录。
 
 状态为 0、超时、传输失败、非 201、解析失败都算 HTTP 缺失，不能因为数据库里已有记录而判通过。
+
+`same_order_amount_conflict` 的逐对检查在上述基础上改为：
+
+- 恰好一个 201、一个 409；201 的金额必须等于该 201 槽位的计划金额（100 或 200），不能从响应推断；
+- 201 必须无 `issues`、无 `error`，`Location` 指向 201 的 `payment_id`；
+- 409 只允许 `request_id` 与 `error`；`error.code` 必须精确为 `PAYMENT_CONFLICT`，不得带 `payment`、`issues`、`Location`，`message` 不进入受控记录；
+- 两个响应的 `request_id` 必须各自唯一且为 UUIDv4；409 的 `payment_id` 必须为空；
+- 审计另报 `http_409`、`winner_amounts`、`winner_slots`，不要求两个金额都获胜。
 
 ### 3.3 数据库逐单检查
 
@@ -91,6 +134,8 @@ k6 的 `constant-arrival-rate` 在 `duration` 边界或调度追赶时可能多�
 - 额外结果处理记录、同一订单多条处理记录；
 - 金额互换或币种/状态不一致；
 - 响应中的 `payment_id` 与数据库逐单不一致。
+
+对 `same_order_amount_conflict`，每笔计划的预期金额取 201 响应所在槽位的计划金额；如果数据库/渠道/处理记录被输家金额覆盖，`db_amount_mismatch`、`channel_amount_mismatch` 或 `handling_evidence_amount` 会失败。
 
 每笔计划订单还必须满足：
 
@@ -108,7 +153,9 @@ k6 的 `constant-arrival-rate` 在 `duration` 边界或调度追赶时可能多�
 - 调度：`schedule_missing`、`schedule_dropped`、`dropped_metric_absent_not_accepted`、`dropped_metric_malformed`；
 - HTTP：`http_missing`、`http_extra`、`http_response_missing`、`http_status`、`http_amount_mismatch`、`http_payment_id_invalid`、`http_payment_id_duplicate`、`http_issues`；
 - 数据库集合：`db_missing`、`db_extra`、`db_count_mismatch`、`db_identity_mismatch`；
-- 逐单事实：`db_amount_mismatch`、`db_result_mismatch`、`db_payment_id_mismatch`、`channel_missing`、`channel_orphan`、`channel_reference_mismatch`、`handling_missing`、`handling_extra`、`handling_request_mismatch`、`handling_evidence_amount` 等。
+- 逐单事实：`db_amount_mismatch`、`db_result_mismatch`、`db_payment_id_mismatch`、`channel_missing`、`channel_orphan`、`channel_reference_mismatch`、`handling_missing`、`handling_extra`、`handling_request_mismatch`、`handling_evidence_amount` 等；
+- 同单并发组层：`pair_status_set`、`background_status_set`、`group_record_set_mismatch`、`pair_payment_id_mismatch`、`request_id_duplicate`、`payment_id_duplicate`、`time_window_no_overlap`、`stage_order_violation`、`strict_creation_audit_failed`。`strict_creation_audit_failed` 表示创建投影复用的严格 DB/渠道/处理记录审计未通过，具体详细 code 同时列出。
+- 同单不同金额冲突：`conflict_error_code`、`conflict_error_missing`、`conflict_payment_present`、`conflict_issues_present`、`conflict_location_present`、`creation_has_error`、`planned_amount_invalid`；这些 code 用于区分错码、双 201、409 混合包装和按槽位计划金额审计失败。
 
 无响应时仍会读取数据库快照并生成上述分类，但绝不会因此判通过。
 
@@ -160,18 +207,22 @@ docker image inspect payment-hub-migrate:load-local >/dev/null
 
 # 默认证据目录 /tmp/opencode/payment-hub-correctness
 tests/benchmark/run-k6.sh correctness --migrate-image payment-hub-migrate:load-local
+tests/benchmark/run-k6.sh correctness --scenario same_order_concurrency \
+  --migrate-image payment-hub-migrate:load-local
+tests/benchmark/run-k6.sh correctness --scenario same_order_amount_conflict \
+  --migrate-image payment-hub-migrate:load-local
 ```
 
 `correctness` 是唯一子命令；未知子命令立即退出 2。完整参数以
 `tests/benchmark/run-k6.sh --help` 为准，README 不重复维护第二份参数表。
 
-运行顺序固定：环境准备 → 迁移 → 应用就绪 → `r50` 50 RPS×30s → 只读审计 → 通过后 `r200` 200 RPS×30s → 最终只读审计 → 清理。第一档失败时第二档不会启动。
+运行顺序固定：环境准备 → 迁移 → 应用就绪 → 按场景计划依次执行阶段 → 每阶段只读审计 → 最终只读审计 → 清理。第一阶段失败时后续阶段不会启动。
 
 ### 退出码
 
 | 退出码 | 含义 |
 |---:|---|
-| 0 | 两档均完成且严格审计通过，清理成功 |
+| 0 | 场景所有阶段完成且严格审计通过，清理成功 |
 | 2 | 前置条件/用法/工具/镜像/隔离环境准备失败 |
 | 3 | 测试已执行但正确性未通过（含调度、HTTP、数据库、渠道、处理记录异常） |
 | 4 | 编排器内部错误或证据脱敏失败 |
@@ -189,6 +240,8 @@ tests/benchmark/run-k6.sh correctness --migrate-image payment-hub-migrate:load-l
 <run_dir>/plan.json
 <run_dir>/stages/r50/{summary.json,console.log,records.json,db.json}
 <run_dir>/stages/r200/{summary.json,console.log,records.json,db.json}
+<run_dir>/stages/pair_warmup/...
+<run_dir>/stages/mixed/...
 <run_dir>/audit-r50.json
 <run_dir>/audit.json
 <run_dir>/run-summary.json
@@ -196,28 +249,36 @@ tests/benchmark/run-k6.sh correctness --migrate-image payment-hub-migrate:load-l
 <run_dir>/app/app.log
 ```
 
-- `plan.json` 是完整计划（7500 条订单），用于逐单集合比较。
+- `plan.json` 是完整计划；不同场景的计划订单数不同，审计按场景计划逐单比较。
 - k6 `summary.json` 只保留调度/计数指标，不复制计划元数据；`console.log` 是逐迭代受控记录，`records.json` 是解析后的记录，不含响应正文或任意业务错误文本。
 - `db.json` 是三张业务表全量只读快照。
-- `audit.json` 是最终严格审计报告；`run-summary.json` 记录源码 SHA/分支/脏状态、镜像、阶段计数、findings、清理状态。
+- `audit.json` 是最终严格审计报告；`run-summary.json` 记录源码 SHA/分支/脏状态、镜像、阶段计数、findings、时间窗和清理状态。
 - 证据可能包含业务订单号、支付 ID、请求 ID；这些不是凭据。运行器会对已知的密码、API key、DSN 值做脱敏，并在结束时复查。不要把证据目录提交到仓库或公开。
 
 ## 8. 聚焦测试
 
-以下测试不运行真实两档。编排/信号/审计反例不需要应用；k6 受控记录测试只对本地 stub 发 1 次请求；真实数据库反例只启动一次性 PostgreSQL 容器。
+以下测试不运行真实两档。编排/信号/审计反例不需要应用；k6 受控记录测试只对本地 stub 发少量请求；真实数据库反例只启动一次性 PostgreSQL 容器。
 
 ```bash
 # 编排器：计划、端口、控制台记录解析、环境清理
 python3 -B -m unittest discover \
   -s tests/benchmark/correctness -p 'test_*.py' -v
 
-# 场景审计：纯函数反例
+# 场景审计：distinct_orders 纯函数反例
 python3 -B -m unittest discover \
   -s tests/benchmark/correctness/scenarios/distinct_orders -p 'test_audit.py' -v
 
-# 场景审计：一次性真实 PostgreSQL 反例（需要本地 Docker、psql 和固定 PG 镜像）
+# 场景审计：distinct_orders 一次性真实 PostgreSQL 反例
 python3 -B -m unittest discover \
   -s tests/benchmark/correctness/scenarios/distinct_orders -p 'test_audit_db.py' -v
+
+# 场景审计：same_order_concurrency 纯函数反例
+python3 -B -m unittest discover \
+  -s tests/benchmark/correctness/scenarios/same_order_concurrency -p 'test_audit.py' -v
+
+# 场景审计：same_order_amount_conflict 纯函数反例
+python3 -B -m unittest discover \
+  -s tests/benchmark/correctness/scenarios/same_order_concurrency -p 'test_audit_amount_conflict.py' -v
 ```
 
 真实数据库反例至少覆盖：
@@ -229,7 +290,7 @@ python3 -B -m unittest discover \
 - 缺少 HTTP 响应但数据库仍有记录失败，且仍产出数据库计数；
 - 额外结果处理记录失败。
 
-真实两档是负责人最终验收步骤，不在本目录的自动聚焦测试中重复执行。
+真实场景运行是负责人最终验收步骤，不在本目录的自动聚焦测试中重复执行。
 
 ## 9. 限制与未覆盖
 
@@ -237,5 +298,21 @@ python3 -B -m unittest discover \
 - 不做 CPU 绑核、五轮重复、Stress 换挡、监控栈或固定 55432 端口；这些仍由性能基准路径负责。
 - 应用在宿主机运行、PostgreSQL 在容器中；这不是生产部署拓扑。数据库是独立的、一次性的真实 PostgreSQL 实例。
 - 单次运行不能替代统计重复；宿主调度导致的 k6 丢发会按 `schedule_missing` 明确失败，而不是用到达率名义值掩盖。
+- 同单场景只证明 `http.batch` 客户端并发和 201/200 幂等结果；同单冲突场景只证明 201/409 的金额冲突语义、单订单/单渠道/单处理记录和 201 槽位计划金额审计；两者都不证明服务端支付入口的重叠。同参场景不要求 200 UNKNOWN 必现，冲突场景不要求两个金额都获胜。
 - SIGTERM 由入口转换为中断退出，`main` 的 `finally` 仍停止 app/k6、删除迁移容器并执行 `compose down -v`；SIGINT 保持 130。
 - 证据中的样本只保留有限条；完整逐单差异需要结合 `records.json`、`db.json` 和 `audit.json` 的计数判断。
+
+## 10. 本批验收记录
+
+2026-11-29 在本地 k6 v2.4.0、真实应用进程和隔离 PostgreSQL 上执行以下场景。
+三次入口均退出 0，审计和资源清理通过。运行 ID 用于关联仓库外的原始证据；
+证据不入库，重新运行会生成新的 ID。
+
+| 场景 | 运行 ID | 已验证 |
+|---|---|---|
+| `correctness --scenario distinct_orders` | `005d2c180fc1` | 50/200 RPS 各 30 秒，分别 1,500/6,000 笔 `201`；计划、HTTP、订单、渠道交易和结果记录逐单一致。 |
+| `correctness --scenario same_order_concurrency` | `6669ed339e49` | 20 组小批量、150 组叠加 200 RPS × 30 秒背景；每组一个 `201`、一个 `200`，同一支付 ID，只产生一笔渠道交易；6,000 笔背景订单对账通过。 |
+| `correctness --scenario same_order_amount_conflict` | `1740884a51de` | 同样的两阶段调度；170 组均为一个 `201`、一个 `409 PAYMENT_CONFLICT`。两种测试金额分别胜出 96/74 次，持久化金额逐笔等于胜出请求的原始金额；6,000 笔背景订单对账通过。 |
+
+同单同参与冲突的背景请求、探针均发往**同一应用实例**；但没有用屏障证明首单
+放行之前重试已返回。未执行 350/400 RPS 或正式五轮基准。

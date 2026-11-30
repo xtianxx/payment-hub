@@ -20,9 +20,9 @@ from unittest import mock
 import run_correctness
 
 
-def runner_for(tmp: str) -> run_correctness.Runner:
+def runner_for(tmp: str, scenario: str = "distinct_orders") -> run_correctness.Runner:
     args = argparse.Namespace(
-        scenario="distinct_orders",
+        scenario=scenario,
         migrate_image="local/migrate:test",
         artifacts_dir=tmp,
         docker=None,
@@ -65,6 +65,61 @@ class PlanTest(unittest.TestCase):
         self.assertGreater(len(amounts), 1)
         for order in plan["orders"]:
             self.assertEqual(order["amount"], plan["amounts"][order["seq"] % len(plan["amounts"])])
+
+    def test_same_order_concurrency_plan_shape(self) -> None:
+        runner = runner_for(self.tmp, "same_order_concurrency")
+        runner.run_id = "a1b2c3d4e5f6"
+        runner.db_name = "phc_a1b2c3d4e5f6"
+        runner.db_user = "phc_a1b2c3d4e5f6"
+        runner.client_id = "correctness-a1b2c3d4e5f6"
+        plan = runner.scenario_spec.build_plan(
+            run_id=runner.run_id,
+            database=runner.db_name,
+            user=runner.db_user,
+            client_id=runner.client_id,
+        )
+        self.assertEqual([stage["name"] for stage in plan["stages"]],
+                         ["pair_warmup", "mixed"])
+        self.assertEqual([stage["planned"] for stage in plan["stages"]], [20, 6150])
+        self.assertEqual(len(plan["orders"]), 6170)
+        self.assertEqual(plan["total_requests"], 6340)
+        self.assertEqual(
+            {group["name"]: (group["planned_orders"], group["requests_per_order"])
+             for group in plan["groups"]},
+            {"warmup": (20, 2), "background": (6000, 1), "probe": (150, 2)},
+        )
+        self.assertEqual(len({order["order_no"] for order in plan["orders"]}), 6170)
+
+    def test_same_order_amount_conflict_plan_shape(self) -> None:
+        runner = runner_for(self.tmp, "same_order_amount_conflict")
+        runner.run_id = "a1b2c3d4e5f6"
+        runner.db_name = "phc_a1b2c3d4e5f6"
+        runner.db_user = "phc_a1b2c3d4e5f6"
+        runner.client_id = "correctness-a1b2c3d4e5f6"
+        plan = runner.scenario_spec.build_plan(
+            run_id=runner.run_id,
+            database=runner.db_name,
+            user=runner.db_user,
+            client_id=runner.client_id,
+        )
+        self.assertEqual(plan["scenario"], "same_order_amount_conflict")
+        self.assertEqual(plan["pair_mode"], "amount_conflict")
+        self.assertEqual(plan["conflict_slot_amounts"], [100, 200])
+        self.assertEqual([stage["name"] for stage in plan["stages"]],
+                         ["pair_warmup", "mixed"])
+        self.assertEqual([stage["planned"] for stage in plan["stages"]], [20, 6150])
+        self.assertEqual(len(plan["orders"]), 6170)
+        self.assertEqual(plan["total_requests"], 6340)
+        pairs = [order for order in plan["orders"] if order["requests"] == 2]
+        self.assertEqual(len(pairs), 170)
+        for order in pairs:
+            self.assertIsNone(order["amount"])
+            self.assertIn(order["slot_amounts"], ([100, 200], [200, 100]))
+        for order in plan["orders"]:
+            if order["requests"] == 2 and order["seq"] % 2 == 0:
+                self.assertEqual(order["slot_amounts"], [100, 200])
+            elif order["requests"] == 2:
+                self.assertEqual(order["slot_amounts"], [200, 100])
 
     def test_artifacts_root_inside_repository_is_rejected(self) -> None:
         with self.assertRaises(run_correctness.PreconditionError):
@@ -180,6 +235,222 @@ class PlanTest(unittest.TestCase):
         self.assertIn("--", command)
         self.assertLess(command.index("--"), command.index(image_id))
 
+    def test_same_order_k6_record_does_not_echo_arbitrary_text(self) -> None:
+        k6_path = shutil.which("k6")
+        if not k6_path:
+            self.skipTest("未找到 k6")
+        marker = "UNTRUSTED-SAME-ORDER-CANARY"
+        state = {"count": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                state["count"] += 1
+                body = json.dumps({
+                    "request_id": marker,
+                    "payment": {
+                        "business_order_no": marker,
+                        "payment_id": marker,
+                        "amount": 100,
+                        "currency": marker,
+                        "result": marker,
+                        "confirmed_at": marker,
+                    },
+                    "issues": [{"code": marker, "message": marker}],
+                    "error": {"code": marker, "message": marker},
+                }).encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        console_path = Path(self.tmp) / "same-order-console.log"
+        summary_path = Path(self.tmp) / "same-order-summary.json"
+        env = run_correctness.sanitized_env(
+            run_correctness.same_order_spec.inspect_environment()
+        )
+        env.update({
+            "STAGE": "pair_warmup",
+            "STAGE_KIND": "warmup",
+            "DURATION": "1s",
+            "PAIR_GROUP": "warmup",
+            "PAIR_PREFIX": "w000000000000",
+            "PAIR_PLANNED": "1",
+            "PAIR_RATE": "1",
+            "PAIR_PRE_VUS": "1",
+            "PAIR_MAX_VUS": "2",
+            "BACKGROUND_PREFIX": "b000000000000",
+            "BACKGROUND_PLANNED": "0",
+            "BACKGROUND_RATE": "0",
+            "BACKGROUND_PRE_VUS": "0",
+            "BACKGROUND_MAX_VUS": "0",
+            "BASE_URL": f"http://127.0.0.1:{port}",
+            "PERF_API_KEY": "test-key",
+            "SUMMARY_PATH": str(summary_path),
+            "HOME": str(Path(self.tmp) / "same-order-home"),
+            "TMPDIR": str(Path(self.tmp) / "same-order-tmp"),
+        })
+        Path(env["HOME"]).mkdir()
+        Path(env["TMPDIR"]).mkdir()
+        try:
+            proc = subprocess.run(
+                [
+                    k6_path, "run", "--no-color", "--quiet",
+                    "--console-output", str(console_path),
+                    str(run_correctness.CORRECTNESS_DIR / "scenarios" /
+                        "same_order_concurrency" / "scenario.js"),
+                ],
+                env=env, cwd=str(run_correctness.REPO),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=30, check=False,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertGreaterEqual(state["count"], 2)
+        records, errors = run_correctness.parse_console_records(console_path)
+        self.assertEqual(errors, 0)
+        self.assertEqual(len(records), 2)
+        for record in records:
+            self.assertEqual(record["role"], "warmup")
+            self.assertEqual(record["business_error_code"], "OTHER")
+            self.assertIsNone(record["payment_id"])
+            self.assertIsNone(record["request_id"])
+            self.assertEqual(record["currency"], "OTHER")
+            self.assertEqual(record["result"], "OTHER")
+        self.assertNotIn(marker, console_path.read_text(encoding="utf-8"))
+        self.assertNotIn(marker, summary_path.read_text(encoding="utf-8"))
+
+    def test_amount_conflict_k6_record_does_not_echo_arbitrary_text(self) -> None:
+        k6_path = shutil.which("k6")
+        if not k6_path:
+            self.skipTest("未找到 k6")
+        marker = "UNTRUSTED-AMOUNT-CONFLICT-CANARY"
+        state = {"count": 0}
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                with lock:
+                    index = state["count"]
+                    state["count"] += 1
+                if index == 0:
+                    body = json.dumps({
+                        "request_id": marker,
+                        "payment": {
+                            "business_order_no": marker,
+                            "payment_id": marker,
+                            "amount": 100,
+                            "currency": marker,
+                            "result": marker,
+                            "confirmed_at": marker,
+                        },
+                        "issues": [{"code": marker, "message": marker}],
+                    }).encode()
+                    status = 201
+                    location = marker
+                else:
+                    body = json.dumps({
+                        "request_id": marker,
+                        "error": {"code": "PAYMENT_CONFLICT", "message": marker},
+                    }).encode()
+                    status = 409
+                    location = ""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if location:
+                    self.send_header("Location", location)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        console_path = Path(self.tmp) / "conflict-console.log"
+        summary_path = Path(self.tmp) / "conflict-summary.json"
+        env = run_correctness.sanitized_env(
+            run_correctness.same_order_conflict_spec.inspect_environment()
+        )
+        self.assertEqual(env["PAIR_MODE"], "amount_conflict")
+        self.assertEqual(env["SLOT_AMOUNTS"], "100,200")
+        env.update({
+            "STAGE": "pair_warmup",
+            "STAGE_KIND": "warmup",
+            "DURATION": "1s",
+            "PAIR_GROUP": "warmup",
+            "PAIR_PREFIX": "w000000000000",
+            "PAIR_PLANNED": "1",
+            "PAIR_RATE": "1",
+            "PAIR_PRE_VUS": "1",
+            "PAIR_MAX_VUS": "2",
+            "BACKGROUND_PREFIX": "b000000000000",
+            "BACKGROUND_PLANNED": "0",
+            "BACKGROUND_RATE": "0",
+            "BACKGROUND_PRE_VUS": "0",
+            "BACKGROUND_MAX_VUS": "0",
+            "BASE_URL": f"http://127.0.0.1:{port}",
+            "PERF_API_KEY": "test-key",
+            "SUMMARY_PATH": str(summary_path),
+            "HOME": str(Path(self.tmp) / "conflict-home"),
+            "TMPDIR": str(Path(self.tmp) / "conflict-tmp"),
+        })
+        Path(env["HOME"]).mkdir()
+        Path(env["TMPDIR"]).mkdir()
+        try:
+            proc = subprocess.run(
+                [
+                    k6_path, "run", "--no-color", "--quiet",
+                    "--console-output", str(console_path),
+                    str(run_correctness.same_order_conflict_spec.SCENARIO_JS),
+                ],
+                env=env, cwd=str(run_correctness.REPO),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=30, check=False,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(state["count"], 2)
+        records, errors = run_correctness.parse_console_records(console_path)
+        self.assertEqual(errors, 0)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(sorted(record["status"] for record in records), [201, 409])
+        conflict = next(record for record in records if record["status"] == 409)
+        self.assertEqual(conflict["business_error_code"], "PAYMENT_CONFLICT")
+        self.assertIsNone(conflict["payment_id"])
+        self.assertIsNone(conflict["request_id"])
+        self.assertTrue(conflict["error_present"])
+        created = next(record for record in records if record["status"] == 201)
+        self.assertEqual(created["business_order_no"], "OTHER")
+        self.assertIsNone(created["payment_id"])
+        self.assertEqual(created["currency"], "OTHER")
+        self.assertEqual(created["result"], "OTHER")
+        self.assertIsNone(created["confirmed_at"])
+        self.assertNotIn(marker, console_path.read_text(encoding="utf-8"))
+        self.assertNotIn(marker, summary_path.read_text(encoding="utf-8"))
+
     def test_verify_resources_absent_fails_closed_on_docker_list_error(self) -> None:
         self.runner.docker = "/usr/bin/docker"
         self.runner.project = "phc-test"
@@ -201,6 +472,8 @@ class PlanTest(unittest.TestCase):
         )
         self.assertEqual(help_proc.returncode, 0)
         self.assertIn("correctness", help_proc.stdout)
+        self.assertIn("same_order_concurrency", help_proc.stdout)
+        self.assertIn("same_order_amount_conflict", help_proc.stdout)
         unknown = subprocess.run(
             [str(entry), "smoke"], cwd=str(run_correctness.REPO),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
