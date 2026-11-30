@@ -1,0 +1,640 @@
+openapi: 3.1.0
+
+info:
+  title: Payment Hub 商城支付接口
+  version: 1.0.0
+  summary: 模拟商城一次性付款的提交与单笔查询
+  description: |
+    本文件是 [HTTP 合同](./http-api.md) 的机器可读摘要，只覆盖三个业务入口：
+    提交付款、按平台支付订单号查询、按商城业务订单号查询。
+
+    权威语义以 Markdown 合同为准。以下内容 OpenAPI 无法完整表达，只能以
+    `description` 与 `x-` 扩展记录，工具不得据此推断可放宽：
+
+    - 严格 JSON 解析：拒绝未知字段、拒绝同字段重复出现、拒绝对象后的额外内容；
+    - 金额只接受十进制整数字面量，拒绝 `"100"`、`100.0`、`1e2`，且不得经过浮点数；
+      注意 JSON Schema 的 `integer` 会接受 `100.0` 与 `1e2`，该字段以
+      `x-number-literal-form` 为规范性约束，服务端必须做词法级检查，不能只依赖 schema 校验；
+    - 请求体按实际读取字节数限制为 4096，不信任 `Content-Length`；4096 是本项目演示接口的
+      保护值，不是 Go、HTTP 或支付行业的通用限额；
+    - 拒绝优先级：鉴权先于一切，随后是媒体类型、内容编码、大小、查询参数、结构与字段
+      （含金额字面量与定位格式）；金额与币种可安全比较时，冲突判定先于新支付意图的业务值校验；
+    - 校验失败不产生副作用：不创建或占用支付意图、不调用 Mock、不改变已有订单；
+    - 状态码表达本次请求如何完成，`payment.result` 表达付款事实，`issues` 表达本次处理问题，
+      三者互不替代；`2xx` 不表示付款成功。
+
+    本文件不含 `/readyz`、`/metrics` 与测试控制通道；它们不属于商城业务入口。
+    仓库未附 LICENSE 文件，因此本文件不声明许可证。
+
+externalDocs:
+  description: HTTP 合同（权威语义）
+  url: https://github.com/xtianxx/payment-hub/blob/main/specs/001-mock-payment/contracts/http-api.md
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: 占位示例；实际监听地址由部署配置 PAYMENT_HUB_HTTP_ADDR 决定，不是约定值。跨不可信网络必须使用 HTTPS。
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: payments
+    description: |
+      单笔支付订单的提交与查询；不提供列表、分页、模糊搜索、修改、删除、重置或重付能力，
+      也不提供强制成功、强制失败入口。Mock 场景控制不是商城业务入口，
+      普通付款请求不能指定 Mock 结果。
+
+x-authoritative-source: ./http-api.md
+x-scope: 三个业务入口；不含 /readyz、/metrics 与测试控制通道
+x-envelope-scope: 统一 JSON 包装与 request_id 只覆盖进入应用处理的请求；HTTP 服务器在进入应用前拒绝的畸形请求不承诺同样的业务包装或请求编号。
+
+paths:
+  /api/v1/payments:
+    post:
+      tags: [payments]
+      summary: 提交付款（登记新订单或复用已有订单）
+      description: |
+        同一支付意图（已验证接入方标识＋business_order_no）及相同金额、币种复用原订单并返回 `200`；
+        金额或币种冲突返回 `409`，不改写原记录。`201` 仅表示平台订单已创建，不表示付款成功。
+
+        请求只接受 `application/json`，可附带一个 `charset=utf-8`；不接受其他媒体类型、
+        其他字符编码参数、重复声明或多个媒体类型。`Content-Encoding` 只允许省略或 `identity`。
+        请求体按实际读取字节数最多 4096 字节。POST 不接受查询参数。
+
+        调用方必须读取 `payment.result` 与 `issues`，不能仅凭状态码判断付款结果。
+      operationId: submitPayment
+      parameters: []
+      requestBody:
+        required: true
+        description: |
+          只包含三个必填字段的单个 JSON 对象。未知字段、重复字段、`null`、数组、
+          多个拼接对象以及对象后的非空白内容一律按 `400` 拒绝。
+          媒体类型正确但内容不是有效 UTF-8 时同样按 `400` 拒绝，不静默替换非法内容。
+          以上校验失败均不创建或占用支付意图、不调用 Mock、不改变已有订单。
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentSubmitRequest'
+            examples:
+              createCny:
+                summary: 100 分（1 元）的 CNY 付款
+                value:
+                  business_order_no: M100
+                  amount: 100
+                  currency: CNY
+      responses:
+        '201':
+          description: |
+            本次新建且登记已提交的订单。仅表示平台订单已创建，结果仍可能是
+            `SUCCEEDED`、`FAILED` 或 `UNKNOWN`。`Location` 指向该订单的查询 URL。
+
+            登记提交不明时，即使随后读到了订单，也不得返回 `201`；应改用 `200` 并按需报告
+            `issues`。此前曾经登记过订单不构成固定返回 `201` 的理由。
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentEnvelope'
+              examples:
+                createdUnknown:
+                  summary: 新建订单，Mock 结果尚未确认
+                  value:
+                    request_id: 0d7476ac-a7c9-4b7b-bbe2-61c353eb78e7
+                    payment:
+                      payment_id: 8b3e19bd-909a-467d-94c7-bf713984f03c
+                      business_order_no: M100
+                      amount: 100
+                      currency: CNY
+                      result: UNKNOWN
+                      registered_at: '2026-11-06T09:00:00Z'
+                      confirmed_at: null
+        '200':
+          description: |
+            复用已有订单。返回后来已确认的结果，不永久冻结首次响应；
+            原始金额、币种和业务订单号不被冲突请求改写。可能带非空 `issues`。
+
+            已确认 `FAILED` 的订单重复提交仍返回原失败结果，首期不支持重新支付；
+            HTTP 层重试不会重新执行渠道付款。登记提交不明但能可靠读回订单时，也使用 `200`，
+            并明确报告本次保存或提交的不确定性。
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentEnvelope'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/PaymentConflict'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      x-rejection-order:
+        - auth
+        - media-type
+        - content-encoding
+        - body-size
+        - query-parameters
+        - json-structure-fields-and-formats
+        - payment-conflict
+        - business-values
+      x-rejection-order-note: |
+        请求体超限先于查询参数检查：例如超过 4096 字节且带额外查询参数时返回 `413`；
+        该相对顺序是当前实现行为，合同未规定，不能据此推断合同保证。
+        结构与字段步骤包含金额整数字面量和 business_order_no 格式；payment-conflict 仅在
+        金额、币种可安全比较且已有订单事实不同时生效；business-values 只对全新支付意图
+        判定越界或非 CNY，不得因此绕过冲突判定。
+      x-request-body-json-policy:
+        reject-unknown-fields: true
+        reject-duplicate-keys: true
+        reject-trailing-content: true
+        reject-top-level-null-array-or-scalar: true
+        reject-invalid-utf8: true
+        require-exact-field-names: true
+      x-max-body-bytes: 4096
+      x-allowed-content-encodings: [identity]
+      x-allowed-content-encodings-note: 省略 Content-Encoding 等同于 identity；其他编码一律 415。
+      x-media-type-policy:
+        reject-other-media-types: true
+        reject-extra-parameters: true
+        reject-multiple-declarations: true
+        allowed-charset: utf-8
+      x-reject-query-parameters: true
+      x-validation-failure-effects: 不创建或占用支付意图、不调用 Mock、不改变已有订单
+      x-business-value-validation-before-persist: true
+      x-submit-unknown-policy:
+        read-back-order-and-attempt-before-deciding: true
+        read-back-does-not-prove-save-completed: true
+        include-payment-only-when-order-facts-reliable: true
+        forbid-201-after-unknown-submit: true
+        forbid-stale-snapshot-or-mock-reply-as-saved-result: true
+        does-not-grant-payment-eligibility: true
+
+    get:
+      tags: [payments]
+      summary: 按商城业务订单号查询单笔订单
+      description: |
+        必须且只能提供一个 `business_order_no` 查询参数。定位键是
+        “已验证接入方标识＋business_order_no”，不会因知道其他接入方的订单号而扩大读取范围。
+
+        结果不一定是最终状态：已有确认结果直接返回；未知结果必须向 Mock 核实原交易。
+        查询不创建订单，也不触发付款。缺失或格式不合法按 `400` 拒绝，不能表述为订单不存在；
+        定位合法但范围内无订单返回 `404`。
+
+        本入口不要求 `Content-Type`，但拒绝任何非空请求体。
+      operationId: getPaymentByBusinessOrderNo
+      parameters:
+        - name: business_order_no
+          in: query
+          required: true
+          description: |
+            1～64 位 ASCII 英文字母、数字、短横线或下划线；区分大小写，
+            不裁剪空格、不转小写、不截断。值按正常 URL 解码后校验。
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '^[A-Za-z0-9_-]+$'
+      responses:
+        '200':
+          $ref: '#/components/responses/PaymentFound'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PaymentNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      x-reject-additional-query-parameters: true
+      x-reject-duplicate-query-parameters: true
+      x-reject-request-body: true
+
+  /api/v1/payments/{payment_id}:
+    get:
+      tags: [payments]
+      summary: 按平台支付订单号查询单笔订单
+      description: |
+        `payment_id` 是平台支付订单 UUIDv4，不是 Mock 交易号或请求编号。
+        即使知道其他接入方的平台订单号，也不获得跨范围读取权限。
+
+        本入口不接受查询参数，也不接受请求体；非空请求体按 `400` 拒绝。
+      operationId: getPaymentByID
+      parameters:
+        - name: payment_id
+          in: path
+          required: true
+          description: |
+            标准带连字符的 UUIDv4，共 36 个字符；十六进制字母大小写均可。
+            不接受短号、花括号或其他编号格式。
+          schema:
+            type: string
+            format: uuid
+            pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$'
+      responses:
+        '200':
+          $ref: '#/components/responses/PaymentFound'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PaymentNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+      x-reject-query-parameters: true
+      x-reject-request-body: true
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        只通过一个 `Authorization: Bearer <API_KEY>` 头携带演示密钥，不使用 OAuth 或登录系统。
+        密钥映射到服务端配置中唯一已验证的接入方身份；不能从 URL、JSON 或其他头
+        推导或覆盖身份，请求体中的 `client_id` 按未知字段拒绝。头名称与 Bearer 方案名按
+        HTTP 规则不区分大小写，密钥值区分大小写并按原值匹配；只接受一个 `Authorization`。
+
+        缺失、重复、格式错误、空密钥或不匹配时统一返回 `401` 与 `UNAUTHORIZED`，
+        并携带 `WWW-Authenticate: Bearer realm="payment-hub"`。错误说明不回显密钥，
+        不透露具体匹配情况，也不退化为匿名业务访问。
+
+        密钥与接入方身份从运行配置加载；缺失或无效时启动失败，不提供默认密钥或免鉴权兜底。
+        换密钥不改变原接入方身份、订单范围或支付意图唯一键。密钥不写入 Git、日志或错误响应；
+        Bearer 本身不加密，本地 HTTP 仅为受控演示，演示级鉴权不等于生产安全已就绪。
+
+  headers:
+    NoStore:
+      required: true
+      description: 三个业务入口的应用响应统一使用 `no-store`；不生成 ETag 或 Last-Modified。
+      schema:
+        type: string
+        const: no-store
+    Location:
+      required: true
+      description: 新建订单时必须返回，使用实际平台支付订单号的查询 URL。
+      schema:
+        type: string
+        example: /api/v1/payments/8b3e19bd-909a-467d-94c7-bf713984f03c
+    WWWAuthenticate:
+      required: true
+      schema:
+        type: string
+        const: Bearer realm="payment-hub"
+
+  schemas:
+    PaymentSubmitRequest:
+      type: object
+      additionalProperties: false
+      required: [business_order_no, amount, currency]
+      description: |
+        `POST /api/v1/payments` 的唯一合法请求体。字段名精确匹配且区分大小写，
+        三个字段均不得缺失或为 `null`。
+
+        `amount` 与 `currency` 的 schema 约束按“新支付意图”的业务值要求表述；
+        若该业务订单号已存在且金额或币种不同，服务端先返回 `409 PAYMENT_CONFLICT`，
+        而不是按本 schema 返回 `400`。按本 schema 预校验的客户端或网关不得把该 `409`
+        分支当成非法请求，也不得据此阻止请求到达服务端。
+      x-conflict-precedence: true
+      properties:
+        business_order_no:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: |
+            1～64 位 ASCII 英文字母、数字、短横线或下划线；区分大小写，
+            不自动裁剪空格、转小写或截断。
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000
+          description: |
+            以分为单位，范围 1～1,000,000，两端包含。只接受 `100` 这类十进制整数字面量；
+            `"100"`、`100.0`、`1e2` 一律按 `400` 拒绝，不自动转型、舍入或取整，
+            解析与比较不得经过二进制浮点数。标准 JSON Schema 的 `integer` 会接受
+            `100.0` 与 `1e2`，本要求必须由服务端按 JSON 词法检查，不能只依赖 schema 校验。
+          x-number-literal-form: decimal-integer-only
+        currency:
+          type: string
+          enum: [CNY]
+          description: 首期只接受准确的 `CNY`，不自动去空格或转大写。
+      x-reject-unknown-fields: true
+      x-reject-duplicate-keys: true
+
+    Payment:
+      type: object
+      additionalProperties: false
+      required:
+        - payment_id
+        - business_order_no
+        - amount
+        - currency
+        - result
+        - registered_at
+        - confirmed_at
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+          description: |
+            平台支付订单号，统一输出小写、带连字符的 UUIDv4；相同支付意图的重复提交不换号。
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        business_order_no:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: 订单原始业务订单号，保留大小写，不被冲突请求的值替换。
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000
+          description: 订单原始整数分金额。
+        currency:
+          type: string
+          enum: [CNY]
+          description: 订单原始币种，首期为 `CNY`。
+        result:
+          type: string
+          enum: [SUCCEEDED, FAILED, UNKNOWN]
+          description: |
+            平台当前可可靠返回的支付结果。`FAILED` 表示平台已确认失败，不是服务器出错；
+            `UNKNOWN` 表示目前无法确认，不等于失败，也不意味着后台正在自动重付。
+            不提供与付款成功混淆的 `success` 布尔字段。
+
+            确认结果必须来自平台已可靠保存的事实，不能把尚未确认提交的更新当作落库成功返回；
+            已可靠保存的明确失败仍是正常的 `payment.result = FAILED`，不能仅因此返回处理错误。
+        registered_at:
+          type: string
+          format: date-time
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$'
+          description: 平台登记时间，UTC RFC3339，末尾为 `Z`，允许小数秒。
+        confirmed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$'
+          description: |
+            平台本地确认时间，UTC RFC3339。`UNKNOWN` 时必须为 `null`；
+            已确认成功或失败时必须有值，且保持与登记时间各自的含义。
+
+    Issue:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      description: 描述本次请求处理问题，不改变订单支付结果。
+      properties:
+        code:
+          type: string
+          enum:
+            - MOCK_RESULT_UNCONFIRMED
+            - MOCK_RESULT_NOT_FOUND
+            - MOCK_EVIDENCE_REJECTED
+            - RESULT_SAVE_ERROR
+            - TRACE_SAVE_ERROR
+          description: |
+            `MOCK_RESULT_UNCONFIRMED`：本次付款或查询未取得可用 Mock 答复；
+            `MOCK_RESULT_NOT_FOUND`：平台订单存在但本次查询无匹配 Mock 记录；
+            `MOCK_EVIDENCE_REJECTED`：Mock 依据错配、冲突或无效；
+            `RESULT_SAVE_ERROR`：本次结果保存失败或提交情况不明；
+            `TRACE_SAVE_ERROR`：本次追踪保存失败或提交情况不明。
+            以上均不代表付款失败，也不授予重付或切换渠道的许可。
+        message:
+          type: string
+          description: 受控、脱敏的说明，不暴露 SQL、凭据或原始异常。
+
+    PaymentEnvelope:
+      type: object
+      additionalProperties: false
+      required: [request_id, payment]
+      description: |
+        可可靠返回订单时的统一包装。`issues` 只描述本次处理问题；
+        它与 `error` 包装互斥，不在同一响应中混用。
+      properties:
+        request_id:
+          type: string
+          format: uuid
+          description: |
+            入口为每次 HTTP 请求生成的 UUIDv4，用于定位问题；不是幂等键。
+            相同支付意图的重放产生新的 request_id，但仍关联原支付订单。
+        payment:
+          $ref: '#/components/schemas/Payment'
+        issues:
+          type: array
+          minItems: 1
+          description: |
+            没有本次问题时省略该字段，不返回空数组。存在 `issues` 时状态码仍为 `2xx`。
+            每项只描述本次处理，不把历史故障当成本次故障重复返回；同次请求可以报告多个问题。
+            `issues` 不是记录已保存、追踪验收通过或事后自动补齐的证明。
+          items:
+            $ref: '#/components/schemas/Issue'
+      x-issues-omitted-when-empty: true
+
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [request_id, error]
+      description: |
+        请求被拒绝或无法可靠返回订单时的统一包装，不带 `payment` 或 `issues`。
+        调用方按稳定的 `code` 分支，不按 `message` 文案分支。示例中的 `message` 文案仅示意，
+        不构成契约，实际文案可能不同。
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_REQUEST
+                - UNAUTHORIZED
+                - PAYMENT_NOT_FOUND
+                - PAYMENT_CONFLICT
+                - PROCESSING_ERROR
+              description: |
+                `INVALID_REQUEST`：HTTP 输入边界或业务值不合法，对应 `400`/`413`/`415`；
+                `UNAUTHORIZED`：未能验证接入方身份，对应 `401`；
+                `PAYMENT_NOT_FOUND`：定位合法但当前范围内无订单，对应 `404`；
+                `PAYMENT_CONFLICT`：同一支付意图的金额或币种冲突，对应 `409`；
+                `PROCESSING_ERROR`：处理故障或依赖不可用，对应 `500`/`503`。
+                处理错误不代表事务已回滚、订单不存在或付款失败。
+            message:
+              type: string
+              description: |
+                受控、脱敏说明，不暴露 SQL、凭据或原始异常，也不拼造订单或返回未经确认登记的
+                候选订单编号。
+
+  responses:
+    PaymentFound:
+      description: |
+        找到并返回订单。已有确认结果直接读取；未知结果必须向 Mock 核实原交易。
+        平台订单存在但 Mock 无匹配记录时仍返回 `200`、已有订单结果及 `MOCK_RESULT_NOT_FOUND`，
+        不是 `404`。存在 `issues` 时状态码不变。
+
+        未知结果取得匹配的确认结果后，按数据模型保存确认与依据；仍无法确认则保留 `UNKNOWN`。
+        查询不得创造新的支付意图、支付尝试或模拟付款效果。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PaymentEnvelope'
+          examples:
+            withTraceIssue:
+              summary: 已有确认成功结果，但本次额外追踪保存失败
+              value:
+                request_id: f2cac80a-3494-40c5-91c0-0286c95abb6e
+                payment:
+                  payment_id: 8b3e19bd-909a-467d-94c7-bf713984f03c
+                  business_order_no: M100
+                  amount: 100
+                  currency: CNY
+                  result: SUCCEEDED
+                  registered_at: '2026-11-06T09:00:00Z'
+                  confirmed_at: '2026-11-06T09:00:01Z'
+                issues:
+                  - code: TRACE_SAVE_ERROR
+                    message: 本次核实记录保存失败
+
+    InvalidRequest:
+      description: |
+        `code = INVALID_REQUEST`，HTTP `400`。覆盖：JSON 结构、字段、类型或业务值不合法；
+        内容不是有效 UTF-8；POST 携带查询参数；GET 携带非空请求体；查询参数缺失、重复或
+        格式不合法；未知字段或重复字段；URL 编码错误。
+
+        补充分支：结构与可比较值完整但金额范围或币种不合法时，按当前接入方和业务订单号做一次
+        只读定位——可靠读到既有不同事实则改为 `409`，可靠查无订单则保持 `400`；
+        读取失败按 `PROCESSING_ERROR` 处理：依赖不可用或超时返回 `503`，其他未预期内部故障
+        返回 `500`。该定位不调用 Mock、不创建或改写订单。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            invalidValue:
+              value:
+                request_id: cc894a81-d54a-4d6b-a321-238ffad9920b
+                error:
+                  code: INVALID_REQUEST
+                  message: 请求内容不合法
+
+    Unauthorized:
+      description: |
+        `code = UNAUTHORIZED`，HTTP `401`。缺少、重复、格式错误、空密钥或不匹配。
+        不读取订单、不调用 Mock；错误说明不回显密钥，不透露具体匹配情况。
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    PaymentNotFound:
+      description: |
+        `code = PAYMENT_NOT_FOUND`，HTTP `404`。定位信息合法，但当前已验证接入方范围内没有
+        平台订单。不用于表示 Mock 无匹配记录或数据库读取失败。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    PaymentConflict:
+      description: |
+        `code = PAYMENT_CONFLICT`，HTTP `409`。同一支付意图的可比较金额或币种与已有订单不同；
+        不修改原事实，也不发起付款。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            amountConflict:
+              value:
+                request_id: cc894a81-d54a-4d6b-a321-238ffad9920b
+                error:
+                  code: PAYMENT_CONFLICT
+                  message: 该业务订单已有不同的金额或币种
+
+    ContentTooLarge:
+      description: |
+        `code = INVALID_REQUEST`，HTTP `413`。POST 请求体按实际读取字节数超过 4096；
+        不能只信任 `Content-Length`。完成受限读取与校验前，不得先登记订单或调用 Mock。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    UnsupportedMediaType:
+      description: |
+        `code = INVALID_REQUEST`，HTTP `415`。媒体类型缺失、不支持、重复声明，
+        字符编码声明不合法，或 `Content-Encoding` 不受支持（只允许省略或 `identity`）。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    InternalError:
+      description: |
+        `code = PROCESSING_ERROR`，HTTP `500`。其他未预期的内部故障。
+        不证明事务已回滚、订单不存在或付款失败，也不授予换业务单号重付的许可。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+    ServiceUnavailable:
+      description: |
+        `code = PROCESSING_ERROR`，HTTP `503`。数据库等依赖暂不可用，或操作超时以致无法可靠
+        完成本次请求。不附加编造的恢复时间或 `Retry-After`。与 `500` 一样，不证明事务已回滚、
+        订单不存在或付款失败，也不授予换业务单号重付的许可。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
