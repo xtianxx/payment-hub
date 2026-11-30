@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Mock 提交答复丢失恢复验证的薄入口。
+"""答复丢失恢复验证的薄入口。
 
 复用 correctness 既有隔离生命周期（Compose PostgreSQL、一次性迁移、唯一
 run_id、清理与脱敏），但不启动 run_correctness 的正常模式应用、不执行其
 性能/并发场景。真实应用由 Go 集成测试宿主启动，k6 只作为受控 HTTP 客户端。
-第二轮使用两个真实应用实例共享同一隔离 PostgreSQL：目标应用 test mode on +
-私有 UDS observer，背景应用 test mode off、独立地址/接入方/凭据。两者不是
-同一实例，不声称同实例并发。
+
+两个显式隔离的场景：
+- reply_loss（默认，入口 `recovery`）：Mock 提交答复丢失。第一轮单目标
+  `ReplyHidden` 后 201 UNKNOWN 并重放/查单；第二轮两个真实应用实例共享隔离
+  PostgreSQL，目标应用 test mode on + 私有 UDS observer，背景应用 test mode
+  off、独立地址/接入方/凭据，两者不是同一实例。
+- client_reply_loss（入口 `client-loss`）：客户端 HTTP 响应丢失。Go 测试宿主
+  在同一进程内组装真实 Router/Store/Submitter/Query/Mock，本地代理完整收到
+  真实 201 SUCCEEDED 后向 k6 零字节断连；单笔轮与背景轮复用同一个真实应用
+  HTTP/支付组件实例，背景轮在同一实例内接收目标与 200 RPS × 30s 背景流量。
 
 固定入口：
   tests/benchmark/run-k6.sh recovery --migrate-image IMAGE ...
+  tests/benchmark/run-k6.sh client-loss --migrate-image IMAGE ...
 或：
-  python3 -B tests/benchmark/correctness/run_k6_recovery.py ...
+  python3 -B tests/benchmark/correctness/run_k6_recovery.py ... [--scenario ...]
 
 不提供 --database-url/--dsn；每次运行创建自己的隔离数据库，绝不连接现有
 业务库。默认执行两轮；`--rounds 1` 只用于聚焦小样。
@@ -43,7 +51,20 @@ RECOVERY_SCENARIO_JS = (
     CORRECTNESS_DIR / "scenarios" / "reply_loss_recovery" / "scenario.js"
 )
 GO_TEST_TIMEOUT_S = 900
-GO_TEST_RUN = "^TestK6RecoveryCorrectness$"
+SCENARIO_REPLY_LOSS = "reply_loss"
+SCENARIO_CLIENT_REPLY_LOSS = "client_reply_loss"
+GO_TEST_NAMES = {
+    SCENARIO_REPLY_LOSS: ("TestK6RecoveryCorrectness",),
+    SCENARIO_CLIENT_REPLY_LOSS: (
+        "TestK6ClientReplyLossCorrectness",
+        "TestK6ClientReplyLossK6OrderMillisecondBoundary",
+    ),
+}
+GO_TEST_PASS_PREFIX = "--- PASS: "
+SCENARIO_LABELS = {
+    SCENARIO_REPLY_LOSS: "Mock 提交答复丢失",
+    SCENARIO_CLIENT_REPLY_LOSS: "客户端 HTTP 响应丢失",
+}
 
 
 def utc_now() -> str:
@@ -53,10 +74,16 @@ def utc_now() -> str:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "在一次性隔离 PostgreSQL 上运行 k6 回复丢失恢复正确性验证。"
-            "第一轮验证单目标回复丢失后的重放/查单；第二轮验证 6000/30s "
-            "背景并发窗口内的目标恢复。"
+            "在一次性隔离 PostgreSQL 上运行 k6 答复丢失恢复正确性验证。"
+            "reply_loss 验证 Mock 提交答复丢失；client_reply_loss 验证客户端 "
+            "HTTP 响应丢失。两者均先跑单笔轮，再跑 6000/30s 背景窗口轮。"
         )
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=(SCENARIO_REPLY_LOSS, SCENARIO_CLIENT_REPLY_LOSS),
+        default=SCENARIO_REPLY_LOSS,
+        help="显式选择丢失类型；默认 reply_loss（保持 recovery 入口行为）",
     )
     parser.add_argument(
         "--migrate-image", required=True,
@@ -132,7 +159,7 @@ def prepare_identity(runner: rc.Runner) -> None:
     runner.client_id = "recovery-" + run_id[:12]
 
 
-def check_recovery_scenario(runner: rc.Runner) -> None:
+def check_recovery_scenario(runner: rc.Runner, scenario: str) -> None:
     if not RECOVERY_SCENARIO_JS.is_file():
         raise rc.PreconditionError("恢复场景 k6 脚本不存在")
     env = rc.sanitized_env({
@@ -152,6 +179,12 @@ def check_recovery_scenario(runner: rc.Runner) -> None:
         "PROBE_START": "10s",
         "AMOUNTS": "100,101,102,103,999,1000,10000,100000",
     })
+    if scenario == SCENARIO_CLIENT_REPLY_LOSS:
+        env.update({
+            "MODE": "client_mixed",
+            "BACKGROUND_BASE_URL": "http://127.0.0.1:2",
+            "BACKGROUND_API_KEY": "inspect-only",
+        })
     cmd = [runner.k6, "inspect"]  # type: ignore[index]
     for key in sorted(env):
         cmd.extend(["-e", f"{key}={env[key]}"])
@@ -299,8 +332,31 @@ def _terminate_go_test_tree(proc: subprocess.Popen[bytes], runner: rc.Runner) ->
         runner.cleanup_notes.append(f"恢复进程残留 {len(residual)} 个（中断清理仅部分保证）")
 
 
-def run_go_test(runner: rc.Runner, env: Mapping[str, str]) -> int:
+def missing_go_test_passes(log_path: Path, test_names: Sequence[str]) -> List[str]:
+    """返回没有留下 `--- PASS: <name>` 记录的顶层测试名。
+
+    `go test -run` 没有匹配到任何测试时仍以 0 退出，只打印
+    `testing: warning: no tests to run`。只看退出码会把“测试从未执行”记为通过，
+    因此这里要求每个预期测试都留下顶层 PASS 记录。
+    """
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return list(test_names)
+    passed = {
+        line[len(GO_TEST_PASS_PREFIX):].split(" ", 1)[0]
+        for line in text.splitlines()
+        if line.startswith(GO_TEST_PASS_PREFIX)
+    }
+    return [name for name in test_names if name not in passed]
+
+
+def run_go_test(runner: rc.Runner, env: Mapping[str, str], scenario: str) -> int:
     assert runner.run_dir is not None and runner.go is not None
+    test_names = GO_TEST_NAMES.get(scenario)
+    if not test_names:
+        raise rc.PreconditionError("未知恢复场景")
+    test_run = "^(" + "|".join(test_names) + ")$"
     log_path = runner.run_dir / "logs" / "go-test.log"
     cmd = [
         runner.go, "test",
@@ -309,7 +365,7 @@ def run_go_test(runner: rc.Runner, env: Mapping[str, str]) -> int:
         "-count=1",
         "-p=1",
         f"-timeout={GO_TEST_TIMEOUT_S}s",
-        "-run", GO_TEST_RUN,
+        "-run", test_run,
         "-v",
         "./tests",
     ]
@@ -339,11 +395,15 @@ def run_go_test(runner: rc.Runner, env: Mapping[str, str]) -> int:
         os.chmod(log_path, 0o600)
     except OSError:
         pass
+    if exit_code == 0:
+        missing = missing_go_test_passes(log_path, test_names)
+        if missing:
+            raise rc.RunError("go test 未执行预期测试：" + ",".join(missing))
     return exit_code
 
 
 class RecoveryRunner(rc.Runner):
-    def prepare_environment(self, cache: Path) -> None:
+    def prepare_environment(self, cache: Path, scenario: str) -> None:
         self.resolve_tools()
         prepare_identity(self)
         self.create_run_layout()
@@ -352,12 +412,34 @@ class RecoveryRunner(rc.Runner):
         self.read_source_info()
         self.start_compose()
         self.migrate_database()
-        check_recovery_scenario(self)
+        check_recovery_scenario(self, scenario)
 
     def run_recovery(self, cache: Path, args: argparse.Namespace) -> int:
-        self.prepare_environment(cache)
+        scenario = getattr(args, "scenario", SCENARIO_REPLY_LOSS)
+        self.prepare_environment(cache, scenario)
         env = build_go_env(self, args, cache)
-        return run_go_test(self, env)
+        return run_go_test(self, env, scenario)
+
+
+def recovery_notes(scenario: str) -> List[str]:
+    notes = [
+        "k6 仅作为受控 HTTP 客户端；真实应用由 Go 集成测试宿主启动。",
+        "第一轮失败时不启动第二轮；--rounds 1 只用于聚焦小样。",
+        "本运行不判定性能，不执行正式基准、Stress 或五轮计划。",
+        "证据包含受控订单/支付/请求 ID，不包含凭据。",
+    ]
+    if scenario == SCENARIO_CLIENT_REPLY_LOSS:
+        notes.insert(
+            1,
+            "单笔与背景轮均由同一真实 Router/Store/Submitter/Query/Mock 实例 "
+            "接收目标与背景流量；代理只吞目标首单的一笔真实 201 响应。",
+        )
+    else:
+        notes.insert(
+            1,
+            "第二轮目标/背景两个应用共享同一隔离 PostgreSQL，但不是同一实例。",
+        )
+    return notes
 
 
 def write_summary(
@@ -368,6 +450,7 @@ def write_summary(
 ) -> None:
     if runner.run_dir is None:
         return
+    scenario = getattr(args, "scenario", SCENARIO_REPLY_LOSS)
     summary = {
         "schema": SCHEMA,
         "status": runner.status,
@@ -375,6 +458,8 @@ def write_summary(
         "started_at": started_at,
         "finished_at": utc_now(),
         "run_id": runner.run_id,
+        "scenario": scenario,
+        "scenario_label": SCENARIO_LABELS.get(scenario, scenario),
         "rounds": args.rounds,
         "source": runner.source_info,
         "images": runner.image_info,
@@ -393,13 +478,7 @@ def write_summary(
             "notes": runner.cleanup_notes,
         },
         "secret_redaction_ok": not runner.secret_leak,
-        "notes": [
-            "k6 仅作为受控 HTTP 客户端；真实应用由 Go 集成测试宿主启动。",
-            "第二轮目标/背景两个应用共享同一隔离 PostgreSQL，但不是同一实例。",
-            "第一轮失败时不启动第二轮；--rounds 1 只用于聚焦小样。",
-            "本运行不判定性能，不执行正式基准、Stress 或五轮计划。",
-            "证据包含受控订单/支付/请求 ID，不包含凭据。",
-        ],
+        "notes": recovery_notes(scenario),
     }
     rc.write_json(runner.run_dir / "recovery-run.json", summary)
 
@@ -419,7 +498,9 @@ def print_report(
         "new": "未完成",
     }
     status = runner.status if runner is not None else "error"
+    scenario = getattr(args, "scenario", SCENARIO_REPLY_LOSS)
     print(f"k6 恢复正确性运行：{labels.get(status, status)}")
+    print(f"场景：{scenario}（{SCENARIO_LABELS.get(scenario, scenario)}）")
     print(f"轮次：{args.rounds}")
     if runner is not None and runner.run_id:
         print(f"运行 ID：{runner.run_id}")

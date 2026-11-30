@@ -267,6 +267,10 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn(
             "go vet -mod=readonly -p=1 -tags=integration ./...", vet_run
         )
+        self.assertIn(
+            "go vet -mod=readonly -p=1 -tags=integration,k6correctness ./...",
+            vet_run,
+        )
         build_run = _run(self.workflow, "build", "Run explicit Go build")
         self.assertIn("go build -mod=readonly -p=1 ./...", build_run)
         self.assertNotIn("build-images.py", build_run)

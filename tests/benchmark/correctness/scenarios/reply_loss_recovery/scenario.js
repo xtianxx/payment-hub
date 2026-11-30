@@ -1,13 +1,18 @@
 // Mock 提交答复丢失恢复验证的 k6 入口。
 //
-// 两种模式：
-// - target/fault：对同一个目标订单按顺序发 POST（首次）、POST（同参重放）、
-//   GET（按业务单号查单）。fault 只发首次 POST，供第二轮在背景开始前复用。
-// - mixed：constant-arrival-rate 背景 200 个不同新订单/秒 × 30s（6000 笔），
-//   并在 10s 时由单 VU 对目标单发同参重放 POST + GET 查单。
+// 两种答复丢失语义共用本脚本：
+// - 渠道答复丢失（MODE=target/fault/mixed）：首次 POST 被服务端隐藏答复，
+//   target 模式顺序发 POST（201 UNKNOWN）、POST（同参重放）、GET（按业务单号查单）；
+//   fault 只发首次 POST，供第二轮在背景开始前复用；mixed 背景 200 个不同新订单/秒
+//   × 30s（6000 笔），并在 10s 时由单 VU 对目标单发同参重放 POST + GET 查单。
+// - 客户端 HTTP 响应丢失（MODE=client_single/client_mixed）：首次 POST 由本地
+//   代理在完整收到真实 201 SUCCEEDED 后向 k6 发零字节并断连，k6 必须观察到真实
+//   transport failure；随后同单同参 POST 返回 200 SUCCEEDED、GET 返回 200。
+//   client_mixed 的背景与 client_single 的探针均走同一真实应用实例。
 //
-// 本脚本只证明 k6 实际发出的请求和收到的响应；服务端入口/真实 Mock COMMIT
-// 屏障由 Go 集成测试通过现有私有 UDS 控制，不在本脚本内。
+// 本脚本只证明 k6 实际发出的请求和收到的响应；服务端入口/故障注入由 Go 集成
+// 测试控制：渠道答复丢失轮使用现有私有 UDS COMMIT 屏障，客户端响应丢失轮使用
+// 本地零字节断开代理，均不在本脚本内。
 // 记录只保留固定白名单字段和格式，不输出响应正文、业务错误文本、token 或 DSN。
 // 严格判定在 tests/k6_recovery_test.go 中完成。
 
@@ -267,19 +272,26 @@ export function backgroundIteration() {
 
 export function probeFlow() {
   probeStarted.add(1);
+  const clientReplyLoss = MODE === 'client_mixed';
   let started = Date.now();
-  let res = postOrder(BASE_URL, API_KEY, 'target_replay', TARGET_ORDER_NO, TARGET_AMOUNT);
+  let res;
+  if (clientReplyLoss) {
+    res = postOrder(BASE_URL, API_KEY, 'target_submit', TARGET_ORDER_NO, TARGET_AMOUNT);
+    recordResponse('target_submit', TARGET_ORDER_NO, TARGET_AMOUNT, res, started, Date.now());
+    started = Date.now();
+  }
+  res = postOrder(BASE_URL, API_KEY, 'target_replay', TARGET_ORDER_NO, TARGET_AMOUNT);
   recordResponse('target_replay', TARGET_ORDER_NO, TARGET_AMOUNT, res, started, Date.now());
 
   started = Date.now();
   res = getOrder(BASE_URL, API_KEY, 'target_query', TARGET_ORDER_NO);
   recordResponse('target_query', TARGET_ORDER_NO, TARGET_AMOUNT, res, started, Date.now());
-  probeRequestCount.add(2);
+  probeRequestCount.add(clientReplyLoss ? 3 : 2);
   probeCompleted.add(1);
 }
 
 export const options = (() => {
-  if (MODE === 'target' || MODE === 'fault') {
+  if (MODE === 'target' || MODE === 'fault' || MODE === 'client_single') {
     return {
       scenarios: {
         target: {
@@ -320,8 +332,9 @@ export const options = (() => {
 })();
 
 export function setup() {
-  if (MODE !== 'target' && MODE !== 'fault' && MODE !== 'mixed') {
-    throw new Error('MODE must be target, fault or mixed');
+  if (MODE !== 'target' && MODE !== 'fault' && MODE !== 'mixed' &&
+      MODE !== 'client_single' && MODE !== 'client_mixed') {
+    throw new Error('MODE must be target, fault, mixed, client_single or client_mixed');
   }
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(BASE_URL)) {
     throw new Error('BASE_URL must be a fixed loopback http://127.0.0.1:<port> URL');
@@ -341,7 +354,7 @@ export function setup() {
   if (!isInteger(TARGET_AMOUNT) || TARGET_AMOUNT < 1 || TARGET_AMOUNT > 1000000) {
     throw new Error('TARGET_AMOUNT must be an integer in [1, 1000000]');
   }
-  if (MODE === 'mixed') {
+  if (MODE === 'mixed' || MODE === 'client_mixed') {
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(BACKGROUND_BASE_URL)) {
       throw new Error('BACKGROUND_BASE_URL must be a fixed loopback http://127.0.0.1:<port> URL');
     }
@@ -349,7 +362,7 @@ export function setup() {
       throw new Error('BACKGROUND_API_KEY is required');
     }
     if (BACKGROUND_BASE_URL === BASE_URL) {
-      throw new Error('target and background BASE_URL must be different applications');
+      throw new Error('target and background URLs must be different');
     }
     if (!ORDER_RE.test(BACKGROUND_PREFIX)) {
       throw new Error('BACKGROUND_PREFIX must be 1..64 alphanumeric/underscore/dash');
