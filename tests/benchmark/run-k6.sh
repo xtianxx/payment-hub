@@ -6,16 +6,21 @@ usage() {
 用法：
   tests/benchmark/run-k6.sh correctness --migrate-image IMAGE [OPTIONS]
 
-correctness 是唯一子命令。固定协议（首版 distinct_orders）：
-  50 RPS × 30s（1500 笔）；通过后 200 RPS × 30s（6000 笔）。
-  一迭代一笔、不同订单、不自动重试；计划/HTTP/数据库逐单严格集合相等。
+correctness 显式注册场景（当前）：
+  distinct_orders              50 RPS×30s（1500），通过后 200 RPS×30s（6000）。
+  same_order_concurrency       20 对同参 warmup；随后 30s 背景 200 POST/s + 探针 5 对/s。
+  same_order_amount_conflict   20 对 100/200 冲突 warmup；随后同一 mixed 调度。
+  一对用 http.batch 同时发两个 POST；不预设赢家，按 201 槽位计划金额审计。
+  一迭代/一对按场景定义发送，不自动重试；计划/HTTP/数据库逐单严格集合相等。
   不连接现有业务库，不启动监控栈，不运行五轮性能基准。
 
 必须参数：
   --migrate-image IMAGE            与当前 migrations 匹配的本地迁移镜像
 
-可选参数：
-  --scenario distinct_orders       显式注册的场景；首版只有此场景
+correctness 可选参数：
+  --scenario <registered>          显式注册场景；当前 distinct_orders /
+                                   same_order_concurrency /
+                                   same_order_amount_conflict
   --artifacts-dir DIR              仓库之外的证据根目录
   --docker PATH                    docker 可执行文件
   --k6 PATH                        k6 可执行文件
