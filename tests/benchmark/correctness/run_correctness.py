@@ -33,6 +33,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from scenarios.distinct_orders import audit as distinct_orders_audit
 from scenarios.distinct_orders import spec as distinct_orders_spec
+from scenarios.same_order_concurrency import audit as same_order_audit
+from scenarios.same_order_concurrency import spec as same_order_spec
+from scenarios.same_order_concurrency import spec_conflict as same_order_conflict_spec
 
 sys.dont_write_bytecode = True
 
@@ -64,6 +67,8 @@ PROJECT_PREFIX = "payment-hub-correctness-"
 IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$")
 SCENARIOS = {
     distinct_orders_spec.SCENARIO_ID: (distinct_orders_spec, distinct_orders_audit),
+    same_order_spec.SCENARIO_ID: (same_order_spec, same_order_audit),
+    same_order_conflict_spec.SCENARIO_ID: (same_order_conflict_spec, same_order_audit),
 }
 MAX_LOG_BYTES = 4 * 1024 * 1024
 MAX_REDACT_BYTES = 64 * 1024 * 1024
@@ -1388,6 +1393,7 @@ class Runner:
             },
             "stages": self._stage_reports(),
             "counts": self.audit_final.get("counts") if self.audit_final else {},
+            "windows": self.audit_final.get("windows", {}) if self.audit_final else {},
             "findings": findings,
             "failure": failure,
             "cleanup": {
