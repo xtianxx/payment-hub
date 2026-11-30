@@ -12,11 +12,12 @@ import (
 	"payment-hub/internal/payment"
 )
 
-// registrationBudget is the complete short-transaction budget for one
+// RegistrationBudget is the complete short-transaction budget for one
 // RegisterOrder call. It covers acquiring the connection, BEGIN, the insert or
 // conflict read, COMMIT, rollback, and the postcommit observation hook; it is
-// never renewed per SQL statement.
-const registrationBudget = 2 * time.Second
+// never renewed per SQL statement. It is exported so integration tests can
+// hold a request inside the same limit instead of duplicating the number.
+const RegistrationBudget = 2 * time.Second
 
 const (
 	registerOrderInsertSQL = `INSERT INTO payment_orders
@@ -110,7 +111,7 @@ func (s *Store) RegisterOrder(ctx context.Context, input payment.RegisterOrderIn
 		return payment.RegisterOrderResult{}, payment.ErrUnavailable
 	}
 
-	opCtx, cancel := context.WithTimeout(ctx, registrationBudget)
+	opCtx, cancel := context.WithTimeout(ctx, RegistrationBudget)
 	defer cancel()
 
 	orderID := payment.PaymentOrderID(payment.NewUUIDv4())
