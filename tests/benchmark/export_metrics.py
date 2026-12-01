@@ -1,7 +1,9 @@
 """从 Prometheus 导出 Benchmark 运行时间窗内的契约指标查询结果。
 
-时间窗来自 ``<run-dir>/summary.json``：取所有 ``stage == "load200"`` 阶段中
-有效的 ``k6_started_epoch`` / ``k6_finished_epoch``，整体窗口为最早开始到最晚结束。
+默认时间窗来自 ``<run-dir>/summary.json``：取所有 ``stage == "load200"`` 阶段中
+有效的 ``k6_started_epoch`` / ``k6_finished_epoch``，整体窗口为最早开始到最晚结束，
+包含轮间阶段（smoke/warmup、升载/降载、轮次间隔）。指定 ``--round N`` 时只取该轮
+``load200`` 的测量窗口（当前协议 300 秒），用于逐轮验收。
 查询在窗口结束时刻做一次即时查询（instant query）。
 
 导出布局（``--out`` 指向的目录）：
@@ -10,15 +12,14 @@
   ``labels`` 为按标签名排序后的 ``k=v;...`` 字符串（无标签为空），
   ``timestamp`` 与 ``value`` 保留 Prometheus 返回值原文；空结果只写表头。
 - ``queries.json``：schema 固定为 ``payment-hub.metrics-export.v1``，记录
-  ``run_id``、窗口（ISO Z 与 epoch）、脱敏后的 Prometheus 地址（不含
-  userinfo、query 和 fragment）以及每个查询的
-  ``name``、``csv``、``promql``、``status``、``samples``。
+  ``run_id``、``window_scope``（``round``/``run``）、``round``、窗口（ISO Z 与
+  epoch）、脱敏后的 Prometheus 地址（不含 userinfo、query 和 fragment）以及每个
+  查询的 ``name``、``csv``、``promql``、``status``、``samples``。
 
-整轮 P95 查询中的 ``$__range`` 占位符会替换为整体窗口的整数秒数（例如
-``[330s]``）。其余查询按 ``contracts/metrics.md`` 的查询契约原样使用 ``[1m]``。
-整体窗口按契约取最早 ``load200`` 开始到最晚 ``load200`` 结束，因此包含轮间
-阶段（smoke/warmup、轮次间隔）；单轮对比不应直接使用该整轮 P95，应另行按
-该轮 ``load200`` 阶段窗口查询。
+整轮 P95 查询中的 ``$__range`` 占位符会替换为窗口的整数秒数（逐轮约
+``[300s]``，全运行窗口约 ``[1900s]``）。其余查询按 ``contracts/metrics.md``
+的查询契约原样使用 ``[1m]``。逐轮验收应使用 ``--round``，不要用全运行窗口的
+整轮 P95 直接对照 k6。
 
 退出码：
 
@@ -158,6 +159,12 @@ def parse_args(argv=None):
         required=True,
         help="导出结果目录；已存在且非空时拒绝，成功时原子替换空目录",
     )
+    parser.add_argument(
+        "--round",
+        type=int,
+        default=None,
+        help="只导出该轮 load200 的 300 秒窗口（逐轮验收用）；省略时导出全运行窗口",
+    )
     return parser.parse_args(argv)
 
 
@@ -205,12 +212,23 @@ def _iter_stage_records(summary):
                         yield record
 
 
-def compute_window(summary):
-    """返回 (start_epoch, end_epoch)：所有有效 load200 阶段的最早开始与最晚结束。"""
+def _round_number(record):
+    value = record.get("round")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _stage_windows(records):
     windows = set()
-    for record in _iter_stage_records(summary):
-        if record.get("stage") != LOAD_STAGE:
-            continue
+    for record in records:
         start = _coerce_epoch(record.get("k6_started_epoch"))
         end = _coerce_epoch(record.get("k6_finished_epoch"))
         if start is None or end is None or end <= start:
@@ -218,6 +236,44 @@ def compute_window(summary):
         if _utc_datetime(start) is None or _utc_datetime(end) is None:
             continue
         windows.add((start, end))
+    return windows
+
+
+def compute_window(summary, round_number=None):
+    """返回 (start_epoch, end_epoch)。
+
+    未指定 ``round_number`` 时取所有有效 load200 阶段的最早开始与最晚结束
+    （全运行窗口，包含轮间阶段）；指定时只取该轮 load200 的窗口，用于逐轮验收。
+    """
+    if round_number is not None:
+        rounds = summary.get("rounds")
+        if not isinstance(rounds, list):
+            raise ExportInputError("summary.json 没有 rounds，无法按轮导出")
+        records = []
+        for record in rounds:
+            if not isinstance(record, dict) or _round_number(record) != round_number:
+                continue
+            stages = record.get("stages")
+            if isinstance(stages, list):
+                records.extend(
+                    stage for stage in stages
+                    if isinstance(stage, dict) and stage.get("stage") == LOAD_STAGE
+                )
+        windows = _stage_windows(records)
+        if not windows:
+            raise ExportInputError(
+                f"summary.json 第 {round_number} 轮没有有效的 load200 阶段窗口"
+            )
+        return (
+            min(start for start, _ in windows),
+            max(end for _, end in windows),
+        )
+
+    windows = set()
+    for record in _iter_stage_records(summary):
+        if record.get("stage") != LOAD_STAGE:
+            continue
+        windows |= _stage_windows([record])
     if not windows:
         raise ExportInputError(
             "summary.json 中没有有效的 load200 阶段窗口"
@@ -479,13 +535,13 @@ def _write_json(path, payload):
         raise ExportInputError(f"写入 JSON 失败（{path}）：{exc}") from exc
 
 
-def export_metrics(run_dir, prometheus, out):
+def export_metrics(run_dir, prometheus, out, round_number=None):
     """执行导出；返回退出码。失败时不会在 out 留下任何结果。"""
     summary = _load_summary(run_dir)
-    start_epoch, end_epoch = compute_window(summary)
+    start_epoch, end_epoch = compute_window(summary, round_number)
     window_seconds = int(math.floor((end_epoch - start_epoch) + 0.5))
     if window_seconds <= 0:
-        raise ExportInputError("load200 整体窗口不足 1 秒，无法导出整轮查询")
+        raise ExportInputError("load200 窗口不足 1 秒，无法导出整轮查询")
 
     out_abs = _prepare_out(out)
     try:
@@ -529,6 +585,8 @@ def export_metrics(run_dir, prometheus, out):
         manifest = {
             "schema": SCHEMA,
             "run_id": run_id,
+            "window_scope": "round" if round_number is not None else "run",
+            "round": round_number,
             "window": {
                 "start_utc": _utc_iso(start_epoch),
                 "end_utc": _utc_iso(end_epoch),
@@ -560,7 +618,9 @@ def export_metrics(run_dir, prometheus, out):
 def main(argv=None):
     args = parse_args(argv)
     try:
-        return export_metrics(args.run_dir, args.prometheus, args.out)
+        return export_metrics(
+            args.run_dir, args.prometheus, args.out, round_number=args.round
+        )
     except ExportInputError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2

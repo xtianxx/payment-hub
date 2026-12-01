@@ -7,8 +7,9 @@ import (
 )
 
 // PoolStats is the narrow read-only view the pool collector needs. It is
-// satisfied directly by *pgxpool.Stat, so this package never imports pgx and a
-// single production pool can be shared without opening a second one.
+// satisfied directly by *pgxpool.Stat, so the collector itself does not depend
+// on pgx internals and a single production pool can be shared without opening
+// a second one.
 type PoolStats interface {
 	MaxConns() int32
 	TotalConns() int32

@@ -22,7 +22,7 @@
 
 **Project Type**: 单个 Go Web 服务 + 本地运维脚本
 
-**Performance Goals**: 压测期间抓取间隔 5 秒；不单独测量观测栈自身开销；对照运行保持相同观测栈配置；沿用 200 RPS × 120 秒 × 5 轮
+**Performance Goals**: 压测期间抓取间隔 5 秒；不单独测量观测栈自身开销；对照运行保持相同观测栈配置；200 RPS × 300 秒 × 5 轮，测量前后各 20 秒升载与 30 秒降载
 
 **Constraints**: 指标端点按需开启且仅回环；PostgreSQL 固定端口 55432；监控密码使用本地 `0600` 文件，不进入仓库、环境变量、命令行或日志；观测栈使用 host 网络并以宿主 UID/GID 运行；观测栈用完即停；不采 cAdvisor 和 `pg_stat_statements`
 
@@ -60,6 +60,7 @@
 - **证据检查**：压测后脚本按 `summary.json` 的 5 个测量阶段窗口查询 `up`、`pg_up`、抓取次数和关键序列，写入 `metrics-evidence.json`；每次 `up=1`、`pg_up=1`、抓取次数不少于期望值且序列齐全才算该阶段完整；指标中断不改变基准资格，但标记该运行不用于指标验收。
 - **导出**：`tests/benchmark/export_metrics.py` 把契约查询写入 `$RUN_DIR/metrics-export/`，每个查询一份 CSV 加一份 JSON 汇总，记录时间窗和 PromQL。
 - **运行标识**：沿用现有 `summary.json` 的 12 位 `run_id`；证据目录名为 `<UTC 时间戳>-<run_id>`；轮次标识为 `<run_id>rN`；`metrics-evidence.json` 记录 `run_id` 和 `run_dir`。
+- **平滑升降载**：每轮在 50 RPS × 20 秒预热之后，用 `ramping-arrival-rate` 在 20 秒内从 50 升到 200 RPS；测量结束后用 30 秒从 200 降到 0。两段使用独立订单前缀和独立 stage，按速率积分估算迭代数并给 ±2%（至少 ±10）容差；降载阶段的超时、传输错误、HTTP 错误或业务失败使该轮不合格，但不参与测量窗口和 P95。
 
 ## Project Structure
 

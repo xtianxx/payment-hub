@@ -241,7 +241,7 @@ class ExportMetricsTest(unittest.TestCase):
             }
         )
 
-    def run_main(self, prometheus, out):
+    def run_main(self, prometheus, out, extra=None):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -254,6 +254,7 @@ class ExportMetricsTest(unittest.TestCase):
                     "--out",
                     str(out),
                 ]
+                + list(extra or [])
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -405,6 +406,101 @@ class ExportMetricsTest(unittest.TestCase):
                 float(requested_at), float(WINDOW_END), places=3
             )
         self.assert_no_temp_leftovers()
+
+    def test_round_export_uses_only_that_round_window(self):
+        self.write_summary(
+            {
+                "schema_version": 3,
+                "run_id": "a1b2c3d4e5f6",
+                "rounds": [
+                    {
+                        "round": 1,
+                        "stages": [
+                            {
+                                "stage": "rampup",
+                                "k6_started_epoch": WINDOW_START - 40,
+                                "k6_finished_epoch": WINDOW_START - 20,
+                            },
+                            {
+                                "stage": "load200",
+                                "k6_started_epoch": WINDOW_START,
+                                "k6_finished_epoch": WINDOW_START + 300,
+                            },
+                            {
+                                "stage": "rampdown",
+                                "k6_started_epoch": WINDOW_START + 300,
+                                "k6_finished_epoch": WINDOW_START + 330,
+                            },
+                        ],
+                    },
+                    {
+                        "round": 2,
+                        "stages": [
+                            {
+                                "stage": "load200",
+                                "k6_started_epoch": WINDOW_START + 600,
+                                "k6_finished_epoch": WINDOW_START + 900,
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+        out = self.tmp / "metrics-export-round-2"
+        out.mkdir()
+        with FakePrometheus(lambda query: (200, _vector([]))) as prometheus:
+            code, _, stderr = self.run_main(
+                prometheus.url, out, extra=["--round", "2"]
+            )
+            requests = list(prometheus.requests)
+
+        self.assertEqual(code, 0, stderr)
+        manifest = json.loads(
+            (out / "queries.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["window_scope"], "round")
+        self.assertEqual(manifest["round"], 2)
+        self.assertEqual(
+            manifest["window"]["start_epoch"], WINDOW_START + 600
+        )
+        self.assertEqual(
+            manifest["window"]["end_epoch"], WINDOW_START + 900
+        )
+        full_window = next(
+            entry for entry in manifest["queries"]
+            if entry["name"] == "full_window_p95"
+        )
+        self.assertIn("[300s]", full_window["promql"])
+        self.assertEqual(len(requests), len(EXPECTED_QUERY_NAMES))
+        self.assert_no_temp_leftovers()
+
+    def test_round_export_without_that_round_exits_two(self):
+        self.write_summary(
+            {
+                "schema_version": 3,
+                "run_id": "a1b2c3d4e5f6",
+                "rounds": [
+                    {
+                        "round": 1,
+                        "stages": [
+                            {
+                                "stage": "load200",
+                                "k6_started_epoch": WINDOW_START,
+                                "k6_finished_epoch": WINDOW_START + 300,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        out = self.tmp / "metrics-export-round-9"
+        out.mkdir()
+        code, _, stderr = self.run_main(
+            "http://127.0.0.1:1", out, extra=["--round", "9"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("第 9 轮", stderr)
+        self.assertFalse((out / "queries.json").exists())
 
     def test_empty_result_exports_header_only_csv(self):
         self.write_default_summary()
