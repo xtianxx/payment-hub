@@ -308,6 +308,9 @@ class Runner:
         self.profile = PROFILE
         self.target_rate = TARGET_RATE
         self.rounds = REQUIRED_ROUNDS
+        self.db_timing_diagnostics = bool(
+            getattr(args, "db_timing_diagnostics", False)
+        )
         self.base_run_id = secrets.token_hex(6)
         self.run_id = self.base_run_id
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -963,8 +966,12 @@ class Runner:
             "PAYMENT_HUB_HTTP_ADDR": f"127.0.0.1:{self.app_port}",
             "PAYMENT_HUB_METRICS_ADDR": f"127.0.0.1:{METRICS_HOST_PORT}",
             "PAYMENT_HUB_TEST_MODE": "off",
-            # No pool diagnostic or COMMIT-tracing environment is set.
         })
+        if self.db_timing_diagnostics:
+            # Explicit operator opt-in only. Ambient PAYMENT_HUB_DB_TIMING_DIAGNOSTICS
+            # stays ignored, and this rung is a diagnostic run that must not be
+            # compared with a formal baseline.
+            self.app_env["PAYMENT_HUB_DB_TIMING_DIAGNOSTICS"] = "1"
         self.psql_env = pg_env(
             "127.0.0.1", self.pg_port, self.db_name, self.db_user, self.db_password
         )
@@ -2756,7 +2763,14 @@ class Runner:
             },
             "diagnostics": {
                 "pg_sampler": False,
-                "commit_tracer": False,
+                "commit_tracer": bool(self.db_timing_diagnostics),
+                "db_timing_diagnostics": self.db_timing_diagnostics,
+                "run_kind": (
+                    "diagnostic" if self.db_timing_diagnostics else "formal"
+                ),
+                "comparable_with_formal_baseline": (
+                    not self.db_timing_diagnostics
+                ),
                 "periodic_pool_trace": False,
                 "app_pool_config": "one benchmark-build startup line only; no per-query or periodic stream",
             },
@@ -2916,6 +2930,10 @@ def parse_args(argv):
                               f"(default: {DEFAULT_ARTIFACTS_ROOT})"))
     parser.add_argument("--check-cpu-plan", action="store_true",
                         help="validate the fixed k6/PostgreSQL/app CPU plan and exit without Docker")
+    parser.add_argument("--db-timing-diagnostics", action="store_true",
+                        help=("opt in to the four database timing histograms; the "
+                              "resulting run is marked diagnostic and is not "
+                              "comparable with a formal baseline"))
     return parser.parse_args(argv)
 
 
