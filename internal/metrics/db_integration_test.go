@@ -1,3 +1,5 @@
+//go:build integration
+
 package metrics_test
 
 // Focused real-PostgreSQL checks for the four P0 database histograms. The test

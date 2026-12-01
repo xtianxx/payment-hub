@@ -166,7 +166,7 @@ curl -fsS http://127.0.0.1:19091/metrics |
 
 短次冒烟优先在压测前后各保存一次 `/metrics`，对比 `_count` 和 `_bucket` 的增量。Prometheus 每 5 秒抓取一次，极短运行或样本很少时，窗口分位数可能无数据或不稳定。没有开启并采集诊断指标的运行，看板上的对应面板会显示无数据；这些指标不是逐笔明细，也未加入固定 CSV/JSON 导出清单。
 
-改动计时埋点后，可把已迁移的独立回环测试库连接串注入 `PAYMENT_HUB_METRICS_TEST_DATABASE_URL`，运行 `go test ./internal/metrics -run '^TestDBMetricsIntegration$' -count=1 -v`，复核连接池耗尽、事务内行锁和提交失败的计时边界。未设置连接串时此测试跳过。
+改动计时埋点后，可把已迁移的独立回环测试库连接串注入 `PAYMENT_HUB_METRICS_TEST_DATABASE_URL`，运行 `go test -tags=integration ./internal/metrics -run '^TestDBMetricsIntegration$' -count=1 -v`，复核连接池耗尽、事务内行锁和提交失败的计时边界。未设置连接串时此测试跳过。
 
 ### 按需采集 PostgreSQL WAL、等待事件和 I/O
 
