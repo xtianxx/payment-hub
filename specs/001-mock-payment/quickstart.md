@@ -22,18 +22,49 @@
 
 ## 0. 执行前的准备与检查
 
-### Phase 6新增入口的使用边界
+### 两段命令行演示：正常支付与响应丢失后的重试
 
-当前清单已扩展为default56和DB26/四包，包含受控发布根`TestReleaseGates`及真实HTTP演示根`TestHTTPDemo`，但新增清单的最终整批执行尚待收口，不能引用历史55/25结果证明新增根已通过。
+在仓库根目录执行。两段只使用 Mock 渠道和隔离测试数据，不连接生产环境，也不跑压测。
 
-轻量演示客户端已实现以下固定五步：提交、按ID查询、按业务单号查询、相同重放和合法金额冲突。应用须已独立启动，API key只从环境注入，不放到参数或终端输出：
+**1. 正常支付。** 按本页第 1–3 节准备独立演示库、显式迁移并启动本地应用。
+使用本地容器时，参照[环境配置](../../docs/development.md#3-环境和配置名称)和
+[本地配对镜像运行边界](../../docs/release.md#固定输入与本地运行边界)，不需要发布镜像。
+确认业务端口的 `GET /readyz` 返回 `200`，并在调用脚本的环境中注入该应用对应的
+`PAYMENT_HUB_API_KEY`；不要把密钥写进参数、命令历史或输出。将地址换成实际回环监听地址，
+首次运行选一个该接入方尚未使用的业务单号：
 
 ```sh
 bash scripts/demo.sh --base-url http://127.0.0.1:8080 \
   --business-order-no demo-local-001 --amount 100 --expect-result SUCCEEDED
 ```
 
-这里只是已实现的调用形式，不是当前三场景已实际验收的记录。`--expect-result`仅断言响应，不控制Mock；FAILED/UNKNOWN必须由可信测试准备，不向商户请求加入场景字段。客户端不会清库、删卷或换号重付；失败后不要更换订单号掩盖不明结果。输出为白名单步骤事实，UNKNOWN的issues与付款结果分别判断，不把2xx或演示退出0当作追踪完整。
+脚本应退出 `0` 并输出五步 JSON：首次提交 `201 SUCCEEDED`；按支付 ID、按业务单号和
+同参重提均为 `200 SUCCEEDED`，四次响应的支付 ID 相同；改金额重提返回
+`409 PAYMENT_CONFLICT`（错误码由脚本校验）。`--expect-result` 只断言返回结果，
+不控制 Mock。若首次提交结果不明，保留原业务单号查单或原参重试，不换号重付。
+
+**2. 客户端没收到成功响应。** 按
+[客户端响应丢失场景说明](../../tests/benchmark/correctness/README.md#12-客户端-http-响应丢失client-loss)
+准备 Docker/Compose、psql、k6、匹配 `go.mod` 的 Go 和已缓存的依赖、与当前迁移匹配的本地镜像。
+这段自行创建并清理一次性 PostgreSQL，不复用第一段的应用、数据库或凭据。
+
+```sh
+tests/benchmark/run-k6.sh client-loss \
+  --migrate-image payment-hub-migrate:load-local \
+  --cache-dir /tmp/payment-hub-demo-cache \
+  --rounds 1
+```
+
+看到「通过」且退出 `0` 后，在输出的证据目录中查看 `client-reply-loss.json`：代理完整读到首单的
+`201 SUCCEEDED`，但未转发任何响应字节；客户端记录的是连接重置（`status=0`，
+不是 HTTP 状态码）。同参重试和随后查单均返回 `200 SUCCEEDED`，支付 ID 和首单一致；
+`mock_pay_calls.target_calls = 1` 直接证明本次只调用了一次 Mock 付款，而不是仅凭数据库
+只有一笔渠道交易推断。这里使用 Go 测试进程内组装的真实业务组件，不是部署镜像验收。
+`--rounds 1` 只跑单笔，不启动背景流量。
+
+**演示要点：** 客户端没收到响应，不等于付款失败。先认准原业务单号，再查单或原参重试。
+
+### Phase 6 历史验证入口
 
 真实三场景通过`TestHTTPDemo`在fresh隔离PG/应用/观察器下运行，纳入`check.sh --scope db`，其执行结果须以本轮报告为准。迁移/启动失败诊断和旧镜像兼容性证据边界见`docs/development.md`的Phase 6章节；旧版本兼容目前未验证。
 
