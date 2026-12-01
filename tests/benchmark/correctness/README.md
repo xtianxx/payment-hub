@@ -355,8 +355,10 @@ tests/benchmark/run-k6.sh recovery \
 同单同参与冲突的背景请求、探针均发往**同一应用实例**；但没有用屏障证明首单
 放行之前重试已返回。`recovery` 的故障在背景开始前注入，背景与恢复请求由**不同应用
 实例**处理、共享隔离 PostgreSQL；它没有验证高并发中注入故障、同实例恢复，或
-客户端没收到 HTTP 响应后的恢复。未执行跨接入方 HTTP 查单隔离、真实负载下的中断
-清理演练、350/400 RPS 或正式五轮基准。
+客户端没收到 HTTP 响应后的恢复。该 k6 批次未执行跨接入方 HTTP 查单隔离；该隔离
+现由 `tests/us3_cross_client_query_test.go` 的 integration 子测试
+（`TestUS3Query/cross_client_sequential_query`）覆盖，不属于 k6/基准证据。真实负载
+下的中断清理演练、350/400 RPS 或正式五轮基准仍未执行。
 
 ## 12. 客户端 HTTP 响应丢失（`client-loss`）
 

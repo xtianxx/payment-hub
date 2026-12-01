@@ -84,6 +84,9 @@ func TestUS3Query(t *testing.T) {
 	t.Run("platform not found", func(t *testing.T) {
 		us3RunNotFoundCase(t, repoRoot, runID, dsn, binary)
 	})
+	t.Run("cross client sequential query", func(t *testing.T) {
+		us3RunCrossClientSequentialQuery(t, repoRoot, runID, dsn, binary)
+	})
 	t.Run("confirmed plain", func(t *testing.T) {
 		us3RunConfirmedPlain(t, repoRoot, runID, dsn, binary)
 	})
