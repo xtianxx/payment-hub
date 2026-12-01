@@ -7,12 +7,14 @@ Fixed CLI:
     [--artifacts-dir <outside-repo directory>]
 
 The run is fixed at five sequential rounds, each with a fresh Compose project,
-database, volume and host ports. Each round runs a 2 RPS x 5 s smoke stage, then
-a 50 RPS x 20 s warmup on the real payment path, then the measured
-200 RPS x 120 s stage with 128 pre-allocated/max VUs. Warmup must pass before
-the measured stage starts. No stage is retried. The runner never downloads k6
-or images, never uses the host 5432 port, and never removes a dedicated
-PostgreSQL volume. Evidence is written outside the repository.
+database, volume and host ports. Each round runs a 2 RPS x 5 s smoke stage, a
+50 RPS x 20 s warmup on the real payment path, a 20 s ramp from 50 to 200 RPS,
+the measured 200 RPS x 300 s stage with 128 pre-allocated/max VUs, and a 30 s
+ramp from 200 to 0 RPS. Warmup and the up-ramp must pass before the measured
+stage starts; errors during the down-ramp fail the round. No stage is retried.
+The runner never downloads k6 or images, never uses the host 5432 port, and
+never removes a dedicated PostgreSQL volume. Evidence is written outside the
+repository.
 
 The application is built from the current worktree with the explicit
 `paymenthub_benchmark` build tag, which pins pgxpool MaxConns=16 and emits one
@@ -29,6 +31,7 @@ import fcntl
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -102,12 +105,51 @@ def dollar_tag(*texts, base="ph"):
     while any(f"${tag}$" in text for text in texts):
         tag += "_"
     return f"${tag}$"
+
+
+def parse_nonnegative_integer(raw):
+    """Parse a non-negative integral JSON number; reject booleans and fractions."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0 or not raw.is_integer():
+            return None
+        return int(raw)
+    return None
+
+
+def parse_summary_count(values):
+    """Parse one non-negative integer k6 summary count.
+
+    k6 writes counts as integers. A missing value, a boolean, a string, a
+    negative number, an infinity/NaN or a fractional number is not a valid
+    count and must not be truncated into one.
+    """
+    if not isinstance(values, dict):
+        return None
+    return parse_nonnegative_integer(values.get("count"))
+
+
 TARGET_RATE = 200
 SMOKE_RATE = 2
 SMOKE_DURATION_S = 5
 WARMUP_RATE = 50
 WARMUP_DURATION_S = 20
-LOAD_DURATION_S = 120
+RAMPUP_DURATION_S = 20
+RAMPUP_START_RATE = WARMUP_RATE
+LOAD_DURATION_S = 300
+RAMPDOWN_DURATION_S = 30
+RAMP_TOLERANCE_RATIO = 0.02
+RAMP_MIN_TOLERANCE = 10
+# load200 的客户端调度余量：k6 constant-arrival-rate 在瞬时停顿占满 VU 时会
+# 丢弃到达事件（该迭代从未发出，不是服务端失败）。有效丢弃上限固定为
+# floor(计划迭代数 / 200)，不设最小保底；200 RPS × 300 秒时恰为 300（0.5%）。
+# 丢弃必须在 summary 中如实报告，且起发数加已报告的丢弃数必须等于计划数或
+# 计划数加一；服务端超时、传输、HTTP 和业务错误仍按零容忍处理，其他阶段也
+# 不适用本容差。
+LOAD_DROP_TOLERANCE_DIVISOR = 200
 MAX_VUS = 128
 SMOKE_PRE_VUS = 4
 SMOKE_MAX_VUS = 8
@@ -266,6 +308,9 @@ class Runner:
         self.profile = PROFILE
         self.target_rate = TARGET_RATE
         self.rounds = REQUIRED_ROUNDS
+        self.db_timing_diagnostics = bool(
+            getattr(args, "db_timing_diagnostics", False)
+        )
         self.base_run_id = secrets.token_hex(6)
         self.run_id = self.base_run_id
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -921,8 +966,12 @@ class Runner:
             "PAYMENT_HUB_HTTP_ADDR": f"127.0.0.1:{self.app_port}",
             "PAYMENT_HUB_METRICS_ADDR": f"127.0.0.1:{METRICS_HOST_PORT}",
             "PAYMENT_HUB_TEST_MODE": "off",
-            # No pool diagnostic or COMMIT-tracing environment is set.
         })
+        if self.db_timing_diagnostics:
+            # Explicit operator opt-in only. Ambient PAYMENT_HUB_DB_TIMING_DIAGNOSTICS
+            # stays ignored, and this rung is a diagnostic run that must not be
+            # compared with a formal baseline.
+            self.app_env["PAYMENT_HUB_DB_TIMING_DIAGNOSTICS"] = "1"
         self.psql_env = pg_env(
             "127.0.0.1", self.pg_port, self.db_name, self.db_user, self.db_password
         )
@@ -1248,7 +1297,17 @@ class Runner:
         env.pop("K6_NO_COLOR", None)
         return env
 
-    def run_k6(self, stage, rate, duration_s, prefix, pre_vus, max_vus):
+    def run_k6(
+        self,
+        stage,
+        rate,
+        duration_s,
+        prefix,
+        pre_vus,
+        max_vus,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         summary_rel = f"results/{stage}-summary.json"
         summary_abs = self.run_dir / summary_rel
         if summary_abs.exists():
@@ -1257,6 +1316,8 @@ class Runner:
             "taskset", "-c", K6_CPUS,
             str(self.k6_path), "run", "--quiet", "--no-color", "--no-usage-report",
             "-e", f"STAGE={stage}",
+            "-e", f"EXECUTOR={executor}",
+            "-e", f"START_RATE={rate if start_rate is None else start_rate}",
             "-e", f"RATE={rate}",
             "-e", f"DURATION={duration_s}s",
             "-e", f"BASE_URL=http://127.0.0.1:{self.app_port}",
@@ -1483,18 +1544,53 @@ class Runner:
 
     @staticmethod
     def metric_values(data, name):
-        return data.get("metrics", {}).get(name, {}).get("values", {})
+        metrics = data.get("metrics", {})
+        if not isinstance(metrics, dict):
+            return {}
+        metric = metrics.get(name, {})
+        if not isinstance(metric, dict):
+            return {}
+        values = metric.get("values", {})
+        return values if isinstance(values, dict) else {}
 
-    def stage_record(self, stage, rate, duration_s, prefix, pre_vus, max_vus):
+    def stage_record(
+        self,
+        stage,
+        rate,
+        duration_s,
+        prefix,
+        pre_vus,
+        max_vus,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         started_stages = getattr(self, "started_stages", None)
         if started_stages is None:
             started_stages = set()
             self.started_stages = started_stages
         started_stages.add(stage)
         k6_exit, data, summary_path, observation = self.run_k6(
-            stage, rate, duration_s, prefix, pre_vus, max_vus
+            stage, rate, duration_s, prefix, pre_vus, max_vus,
+            executor=executor, start_rate=start_rate,
         )
-        target_iterations = int(rate * duration_s)
+        ramping = executor == "ramping-arrival-rate"
+        if ramping:
+            expected_rate = ((start_rate or 0) + rate) / 2.0
+        else:
+            expected_rate = rate
+        expected_iterations = expected_rate * duration_s
+        target_iterations = int(round(expected_iterations))
+        target_tolerance = (
+            max(RAMP_MIN_TOLERANCE, int(round(expected_iterations * RAMP_TOLERANCE_RATIO)))
+            if ramping else 0
+        )
+        # load200 允许客户端调度丢弃，但上限是 floor(计划迭代数 / 200)，
+        # 不设最小保底；ramp 阶段仍用 ±2% 迭代数容差，其他阶段的已报告
+        # 丢弃按零容忍处理。
+        load_drop_tolerance = 0
+        if stage == "load200" and not ramping:
+            load_drop_tolerance = target_iterations // LOAD_DROP_TOLERANCE_DIVISOR
+            target_tolerance = load_drop_tolerance
         cpu = observation.get("cpu", {})
         iterations_semantics = (
             "k6 summary `iterations` is completed iterations; "
@@ -1507,7 +1603,11 @@ class Runner:
             )
             return {
                 "stage": stage,
+                "executor": executor,
+                "start_rate": start_rate,
                 "target_rps": rate,
+                "expected_iterations": round(expected_iterations, 6),
+                "target_tolerance": target_tolerance,
                 "duration_s": duration_s,
                 "target_iterations": target_iterations,
                 "order_prefix": prefix,
@@ -1537,6 +1637,9 @@ class Runner:
                 "dropped_iterations_note": (
                     "k6 summary missing; dropped_iterations cannot be classified"
                 ),
+                "dropped_tolerance": load_drop_tolerance,
+                "dropped_within_tolerance": False,
+                "drop_accounting_ok": None,
                 "other_key_metrics_ok": False,
                 "dropped_rate": None,
                 "actual_start_rate": None,
@@ -1583,9 +1686,9 @@ class Runner:
             metrics = {}
         http_values = self.metric_values(data, "http_reqs")
         iterations_values = self.metric_values(data, "iterations")
+        started_values = self.metric_values(data, "payment_iteration_started")
         dropped_metric_present = "dropped_iterations" in metrics
         dropped_metric = metrics.get("dropped_iterations")
-        dropped_values = {}
         dropped_state = "absent"
         dropped = 0
         if dropped_metric_present:
@@ -1593,27 +1696,21 @@ class Runner:
                 dropped_state = "present_malformed"
             else:
                 dropped_values = dropped_metric.get("values")
-                if not isinstance(dropped_values, dict):
+                parsed_dropped = parse_summary_count(dropped_values)
+                if parsed_dropped is None:
                     dropped_state = "present_malformed"
                 else:
-                    raw_count = dropped_values.get("count")
-                    if (
-                        isinstance(raw_count, (int, float))
-                        and not isinstance(raw_count, bool)
-                        and raw_count >= 0
-                        and int(raw_count) == raw_count
-                    ):
-                        dropped = int(raw_count)
-                        dropped_state = (
-                            "reported_zero" if dropped == 0 else "reported_positive"
-                        )
-                    else:
-                        dropped_state = "present_malformed"
-        started_values = self.metric_values(data, "payment_iteration_started")
-        http_reqs = int(http_values.get("count", 0) or 0)
-        iterations = int(iterations_values.get("count", 0) or 0)
+                    dropped = parsed_dropped
+                    dropped_state = (
+                        "reported_zero" if dropped == 0 else "reported_positive"
+                    )
+        http_count = parse_summary_count(http_values)
+        iterations_count = parse_summary_count(iterations_values)
+        started_count = parse_summary_count(started_values)
+        http_reqs = http_count if http_count is not None else 0
+        iterations = iterations_count if iterations_count is not None else 0
         completed_iterations = iterations
-        started_iterations = int(started_values.get("count", 0) or 0)
+        started_iterations = started_count if started_count is not None else 0
         duration = self.metric_values(data, "http_req_duration")
         p95 = duration.get("p(95)")
         p99 = duration.get("p(99)")
@@ -1621,46 +1718,62 @@ class Runner:
         response_values = self.metric_values(data, "payment_response_received")
         business_rate = business_values.get("rate")
         response_rate = response_values.get("rate")
-        business_passes = business_values.get("passes")
-        response_passes = response_values.get("passes")
+        business_passes = parse_nonnegative_integer(business_values.get("passes"))
+        response_passes = parse_nonnegative_integer(response_values.get("passes"))
         http_failed_values = self.metric_values(data, "http_req_failed")
         checks_values = self.metric_values(data, "checks")
         http_failed = http_failed_values.get("rate")
         checks_rate = checks_values.get("rate")
         vus_values = self.metric_values(data, "vus_max")
         vus_max = vus_values.get("max")
-        counts = {
-            "business_fail": int(self.metric_values(data, "payment_business_fail").get("count", 0)),
-            "issues": int(self.metric_values(data, "payment_issues").get("count", 0)),
-            "timeout": int(self.metric_values(data, "payment_timeout").get("count", 0)),
-            "transport_error": int(self.metric_values(data, "payment_transport_error").get("count", 0)),
-            "status_5xx": int(self.metric_values(data, "payment_status_5xx").get("count", 0)),
-            "status_4xx": int(self.metric_values(data, "payment_status_4xx").get("count", 0)),
-            "status_other": int(self.metric_values(data, "payment_status_other").get("count", 0)),
-            "vus_max": vus_max,
-        }
+        counter_metrics = (
+            ("business_fail", "payment_business_fail"),
+            ("issues", "payment_issues"),
+            ("timeout", "payment_timeout"),
+            ("transport_error", "payment_transport_error"),
+            ("status_5xx", "payment_status_5xx"),
+            ("status_4xx", "payment_status_4xx"),
+            ("status_other", "payment_status_other"),
+        )
+        counter_counts = {}
+        malformed_counter_metrics = []
+        for key, metric_name in counter_metrics:
+            if metric_name not in metrics:
+                # k6 omits a counter from the summary when it never samples.
+                counter_counts[key] = 0
+                continue
+            metric = metrics.get(metric_name)
+            values = metric.get("values") if isinstance(metric, dict) else None
+            value = parse_summary_count(values)
+            if value is None:
+                malformed_counter_metrics.append(f"{metric_name}.count")
+                counter_counts[key] = 0
+            else:
+                counter_counts[key] = value
+        counts = {**counter_counts, "vus_max": vus_max}
         missing_metrics = []
-        if not isinstance(http_values.get("count"), (int, float)):
+        if http_count is None:
             missing_metrics.append("http_reqs.count")
-        if not isinstance(iterations_values.get("count"), (int, float)):
+        if iterations_count is None:
             missing_metrics.append("iterations.count")
         # dropped_iterations is evaluated separately: k6 v2.4.0 omits the
         # metric from the summary when no drop samples were emitted. A complete
         # absence is accepted only under the conditions below, while a present
         # but malformed bucket or an explicit positive count is rejected.
-        if not isinstance(started_values.get("count"), (int, float)):
+        if started_count is None:
             missing_metrics.append("payment_iteration_started.count")
+        missing_metrics.extend(malformed_counter_metrics)
         if not isinstance(p95, (int, float)):
             missing_metrics.append("http_req_duration.p(95)")
         if not isinstance(p99, (int, float)):
             missing_metrics.append("http_req_duration.p(99)")
         if not isinstance(business_rate, (int, float)):
             missing_metrics.append("payment_business_ok.rate")
-        if not isinstance(business_passes, (int, float)):
+        if business_passes is None:
             missing_metrics.append("payment_business_ok.passes")
         if not isinstance(response_rate, (int, float)):
             missing_metrics.append("payment_response_received.rate")
-        if not isinstance(response_passes, (int, float)):
+        if response_passes is None:
             missing_metrics.append("payment_response_received.passes")
         if not isinstance(http_failed, (int, float)):
             missing_metrics.append("http_req_failed.rate")
@@ -1681,12 +1794,38 @@ class Runner:
             round(dropped / target_iterations, 9) if target_iterations else None
         )
         target_overshoot = started_iterations - target_iterations
+        reported_drops_usable = (
+            dropped_state == "reported_zero"
+            or (
+                dropped_state == "reported_positive"
+                and dropped <= load_drop_tolerance
+            )
+        )
+        drop_accounting_ok = None
         if stage == "smoke":
             target_check = "smoke_tolerance_10_or_11"
             allowed_targets = {target_iterations, target_iterations + 1}
             target_met = (
                 started_iterations in allowed_targets
                 and completed_iterations in allowed_targets
+            )
+        elif ramping:
+            target_check = "ramp_tolerance"
+            allowed_targets = None
+            target_met = (
+                abs(started_iterations - target_iterations) <= target_tolerance
+                and abs(completed_iterations - target_iterations) <= target_tolerance
+            )
+        elif stage == "load200":
+            # 已报告且在容差内的丢弃必须把起发/完成补到计划数或计划+1；
+            # 超出上限的丢弃不能参与对账，仍由下方超限原因判失败。
+            target_check = "planned_or_plus_one_within_drop_tolerance"
+            allowed_targets = None
+            planned_targets = (target_iterations, target_iterations + 1)
+            effective_dropped = dropped if reported_drops_usable else 0
+            target_met = (
+                started_iterations + effective_dropped in planned_targets
+                and completed_iterations + effective_dropped in planned_targets
             )
         else:
             target_check = "at_least_target"
@@ -1697,6 +1836,8 @@ class Runner:
             )
         dropped_absent_accepted = False
         if dropped_state == "absent":
+            # 摘要缺 dropped_iterations 时只有 target_met 才可接受；load200
+            # 的 target_met 已要求不少发，ramp/其他仍用原目标规则。
             if k6_exit == 0 and other_key_metrics_ok and target_met:
                 dropped_state = "absent_accepted_not_reported"
                 dropped_absent_accepted = True
@@ -1706,9 +1847,17 @@ class Runner:
                 missing_metrics.append("dropped_iterations.count")
         elif dropped_state == "present_malformed":
             missing_metrics.append("dropped_iterations.malformed")
+        if stage == "load200" and not ramping:
+            drop_accounting_ok = bool(
+                target_met
+                and (
+                    reported_drops_usable
+                    or dropped_state == "absent_accepted_not_reported"
+                )
+            )
         key_metrics_ok = not missing_metrics
         clean_responses = (
-            dropped == 0
+            dropped <= load_drop_tolerance
             and http_reqs == iterations
             and started_iterations == iterations
             and counts["timeout"] == 0
@@ -1738,12 +1887,15 @@ class Runner:
         elif dropped_state == "present_malformed":
             reasons.append(
                 "dropped_iterations metric present but malformed "
-                "(count missing, non-numeric or negative)"
+                "(count missing, non-numeric, fractional or negative)"
             )
         if k6_exit != 0:
             reasons.append(f"k6 exit {k6_exit}")
-        if dropped > 0:
-            reasons.append(f"dropped_iterations {dropped} (not a server failure)")
+        if dropped > load_drop_tolerance:
+            reasons.append(
+                f"dropped_iterations {dropped} exceeds tolerance "
+                f"{load_drop_tolerance} (not a server failure)"
+            )
         if http_reqs == 0:
             reasons.append("no HTTP requests started")
         if started_iterations != iterations:
@@ -1759,17 +1911,46 @@ class Runner:
                     f"smoke started/completed {started_iterations}/{iterations} "
                     f"outside {sorted(allowed_targets)} tolerance"
                 )
+            elif ramping:
+                reasons.append(
+                    f"{stage} started/completed {started_iterations}/{iterations} "
+                    f"outside ±{target_tolerance} of expected {target_iterations}"
+                )
+            elif stage == "load200":
+                if (
+                    started_iterations < target_iterations
+                    or completed_iterations < target_iterations
+                ):
+                    detail = (
+                        f"started/completed {started_iterations}/{iterations} "
+                        f"below target {target_iterations} "
+                        f"(tolerance {load_drop_tolerance})"
+                    )
+                else:
+                    detail = (
+                        f"started/completed {started_iterations}/{iterations} "
+                        f"outside planned target {target_iterations} or "
+                        f"{target_iterations + 1} after drop accounting"
+                    )
+                if reported_drops_usable:
+                    detail += (
+                        f"; started + dropped_iterations = "
+                        f"{started_iterations + dropped} is not planned "
+                        f"{target_iterations} or {target_iterations + 1}"
+                    )
+                reasons.append(detail)
             else:
                 reasons.append(
                     f"started/completed {started_iterations}/{iterations} "
-                    f"below target {target_iterations}"
+                    f"below target {target_iterations} "
+                    f"(tolerance {load_drop_tolerance})"
                 )
-        if target_overshoot > 1:
+        if not ramping and target_overshoot > 1:
             reasons.append(
                 f"started_iterations {started_iterations} exceeds target "
                 f"{target_iterations} by {target_overshoot} (>1)"
             )
-        if completed_iterations > target_iterations + 1:
+        if not ramping and completed_iterations > target_iterations + 1:
             reasons.append(
                 f"completed_iterations {completed_iterations} exceeds target "
                 f"{target_iterations} by more than 1"
@@ -1800,11 +1981,17 @@ class Runner:
         # safety/environment failures are escalated by run_round().
         complete = not reasons
         if clean_responses and target_met and key_metrics_ok and sql.get("ok"):
-            sequence_set = (
-                "exact" if target_overshoot == 0
-                else "exact_with_target_overshoot"
-            )
-        elif dropped > 0:
+            if dropped > 0:
+                sequence_set = "exact_within_drop_tolerance"
+            elif target_overshoot == 0:
+                sequence_set = "exact"
+            elif target_overshoot > 0:
+                sequence_set = "exact_with_target_overshoot"
+            else:
+                # 升载/降载的实际迭代数可在目标容差内少一次，不能误标成
+                # “overshoot”；这类阶段没有已报告丢弃。
+                sequence_set = "exact_with_target_shortfall_within_tolerance"
+        elif dropped > load_drop_tolerance:
             sequence_set = "not_exact_due_to_dropped_iterations"
         elif any(counts[key] for key in (
             "timeout", "transport_error", "business_fail",
@@ -1813,6 +2000,16 @@ class Runner:
             sequence_set = "not_exact_due_to_incomplete_or_failed_responses"
         elif not key_metrics_ok:
             sequence_set = "not_exact_due_to_missing_metrics"
+        elif (
+            stage == "load200"
+            and not ramping
+            and dropped > 0
+            and dropped <= load_drop_tolerance
+            and not target_met
+            and http_reqs == iterations
+            and started_iterations == iterations
+        ):
+            sequence_set = "not_exact_due_to_dropped_iterations"
         elif not target_met:
             sequence_set = "not_exact_due_to_target_shortfall"
         elif started_iterations != iterations:
@@ -1835,13 +2032,29 @@ class Runner:
                     "over-target iterations are recorded explicitly, not normalized; "
                     "the runner does not assume a fixed boundary overshoot"
                 )
+        elif ramping and target_overshoot != 0:
+            target_overshoot_note = (
+                "ramp iteration count is within the allowed tolerance; the signed "
+                "delta is recorded explicitly and is not normalized"
+            )
+        elif (
+            not ramping
+            and target_overshoot < 0
+            and 0 < dropped <= load_drop_tolerance
+            and target_met
+        ):
+            target_overshoot_note = (
+                "load200 shortfall is explained by client-side dropped_iterations "
+                "within the scheduling tolerance; the signed delta is recorded, "
+                "not normalized"
+            )
         if dropped_state == "absent_accepted_not_reported":
             dropped_source = "k6_v2.4.0_summary_absent_no_samples"
             dropped_note = (
                 "k6 v2.4.0 omitted dropped_iterations because no drop samples "
                 "were emitted; accepted as not reported only because k6 exit=0, "
-                "other key metrics are complete and target is aligned. This is "
-                "not an explicit zero sample."
+                "other key metrics are complete and target is aligned within this "
+                "stage's rules. This is not an explicit zero sample."
             )
         elif dropped_state == "absent_not_accepted":
             dropped_source = "summary_absent_not_accepted"
@@ -1853,17 +2066,54 @@ class Runner:
             dropped_source = "summary_present_malformed"
             dropped_note = (
                 "dropped_iterations metric is present but values.count is "
-                "missing, non-numeric or negative; rejected."
+                "missing, non-numeric, fractional or negative; rejected."
             )
         elif dropped_state == "reported_zero":
             dropped_source = "summary_reported_zero"
-            dropped_note = "explicit zero dropped_iterations count in k6 summary."
+            if stage == "load200" and not ramping and not drop_accounting_ok:
+                dropped_note = (
+                    "explicit zero dropped_iterations count in k6 summary; it "
+                    "leaves an unexplained start gap instead of explaining the "
+                    "planned or planned+1 target."
+                )
+            else:
+                dropped_note = "explicit zero dropped_iterations count in k6 summary."
         else:
-            dropped_source = "summary_reported_positive"
-            dropped_note = "explicit positive dropped_iterations count; rejected."
+            if dropped <= load_drop_tolerance:
+                dropped_source = "summary_reported_positive_within_tolerance"
+                if stage == "load200" and not ramping and not drop_accounting_ok:
+                    dropped_note = (
+                        f"explicit positive dropped_iterations count {dropped} "
+                        f"(rate {dropped_rate}) is within the load200 scheduling "
+                        f"tolerance {load_drop_tolerance}, but started + dropped "
+                        "does not equal planned or planned+1; not accepted as "
+                        "explaining the start gap."
+                    )
+                else:
+                    dropped_note = (
+                        f"explicit positive dropped_iterations count {dropped} "
+                        f"(rate {dropped_rate}) within the load200 scheduling tolerance "
+                        f"{load_drop_tolerance}; recorded, not rejected."
+                    )
+            else:
+                dropped_source = "summary_reported_positive"
+                dropped_note = "explicit positive dropped_iterations count; rejected."
+        drop_evidence_usable = (
+            reported_drops_usable
+            or dropped_state == "absent_accepted_not_reported"
+        )
+        if stage == "load200" and not ramping:
+            drop_evidence_usable = bool(drop_accounting_ok)
+        dropped_within_tolerance = bool(
+            drop_evidence_usable and dropped <= load_drop_tolerance
+        )
         return {
             "stage": stage,
+            "executor": executor,
+            "start_rate": start_rate,
             "target_rps": rate,
+            "expected_iterations": round(expected_iterations, 6),
+            "target_tolerance": target_tolerance,
             "duration_s": duration_s,
             "target_iterations": target_iterations,
             "order_prefix": prefix,
@@ -1891,6 +2141,9 @@ class Runner:
             "dropped_iterations_source": dropped_source,
             "dropped_iterations_absent_accepted": dropped_absent_accepted,
             "dropped_iterations_note": dropped_note,
+            "dropped_tolerance": load_drop_tolerance,
+            "dropped_within_tolerance": dropped_within_tolerance,
+            "drop_accounting_ok": drop_accounting_ok,
             "other_key_metrics_ok": other_key_metrics_ok,
             "dropped_rate": dropped_rate,
             "actual_start_rate": actual_start_rate,
@@ -1898,7 +2151,9 @@ class Runner:
             "actual_http_rate": actual_http_rate,
             "target_check": target_check,
             "target_met": target_met,
-            "target_exact": bool(target_met and target_overshoot == 0),
+            "target_exact": bool(
+                target_met and target_overshoot == 0 and dropped == 0
+            ),
             "started_target_delta": started_iterations - target_iterations,
             "completed_target_delta": completed_iterations - target_iterations,
             "target_overshoot": target_overshoot,
@@ -1919,6 +2174,7 @@ class Runner:
                 clean_responses
                 and target_met
                 and target_overshoot == 0
+                and dropped == 0
                 and key_metrics_ok
                 and sql.get("ok")
             ),
@@ -1940,7 +2196,9 @@ class Runner:
         self.order_base = f"R{index}K{self.base_run_id}"
         self.smoke_prefix = f"{self.order_base}SMK"
         self.warmup_prefix = f"{self.order_base}W50"
+        self.rampup_prefix = f"{self.order_base}RUP"
         self.load_prefix = f"{self.order_base}L{self.profile}"
+        self.rampdown_prefix = f"{self.order_base}RDN"
         self.compose_started = False
         self.app_proc = None
         self.volume = None
@@ -1972,9 +2230,19 @@ class Runner:
             "stages": [],
         }
 
-    def not_run_stage(self, stage, rate, duration_s, reason):
+    def not_run_stage(
+        self,
+        stage,
+        rate,
+        duration_s,
+        reason,
+        executor="constant-arrival-rate",
+        start_rate=None,
+    ):
         return {
             "stage": stage,
+            "executor": executor,
+            "start_rate": start_rate,
             "target_rps": rate,
             "duration_s": duration_s,
             "not_run": True,
@@ -2044,14 +2312,19 @@ class Runner:
         existing = {stage.get("stage") for stage in record.get("stages", [])}
         started_stages = getattr(self, "started_stages", set())
         stages = [
-            ("smoke", SMOKE_RATE, SMOKE_DURATION_S),
-            ("warmup", WARMUP_RATE, WARMUP_DURATION_S),
-            (f"load{self.profile}", self.target_rate, LOAD_DURATION_S),
+            ("smoke", SMOKE_RATE, SMOKE_DURATION_S, "constant-arrival-rate", None),
+            ("warmup", WARMUP_RATE, WARMUP_DURATION_S, "constant-arrival-rate", None),
+            ("rampup", self.target_rate, RAMPUP_DURATION_S, "ramping-arrival-rate", RAMPUP_START_RATE),
+            (f"load{self.profile}", self.target_rate, LOAD_DURATION_S, "constant-arrival-rate", None),
+            ("rampdown", 0, RAMPDOWN_DURATION_S, "ramping-arrival-rate", self.target_rate),
         ]
-        for name, rate, duration_s in stages:
+        for name, rate, duration_s, executor, start_rate in stages:
             if name in existing:
                 continue
-            marker = self.not_run_stage(name, rate, duration_s, reason_text)
+            marker = self.not_run_stage(
+                name, rate, duration_s, reason_text,
+                executor=executor, start_rate=start_rate,
+            )
             if name in started_stages:
                 marker["not_run"] = False
                 marker["status"] = "failed"
@@ -2070,30 +2343,46 @@ class Runner:
             self.start_compose()
             self.start_app()
             record["pool_config"] = self.pool_config
+
+            def append_stage(stage):
+                record["stages"].append(stage)
+                self.stage_records.append(stage)
+                self.print_stage(stage)
+
+            def mark_not_run(name, rate, duration_s, reason, executor="constant-arrival-rate", start_rate=None):
+                record["stages"].append(
+                    self.not_run_stage(
+                        name, rate, duration_s, reason,
+                        executor=executor, start_rate=start_rate,
+                    )
+                )
+                self.stage_records.append(record["stages"][-1])
+
             record["cpu_pre_smoke"] = self.verify_round_cpus()
             smoke = self.stage_record(
                 "smoke", SMOKE_RATE, SMOKE_DURATION_S, self.smoke_prefix,
                 SMOKE_PRE_VUS, SMOKE_MAX_VUS,
             )
-            record["stages"].append(smoke)
-            self.stage_records.append(smoke)
-            self.print_stage(smoke)
+            append_stage(smoke)
             if not smoke.get("complete"):
-                warmup = self.not_run_stage(
-                    "warmup", WARMUP_RATE, WARMUP_DURATION_S,
-                    "smoke did not pass; warmup not started",
+                reason = "smoke did not pass; warmup not started"
+                mark_not_run("warmup", WARMUP_RATE, WARMUP_DURATION_S, reason)
+                mark_not_run(
+                    "rampup", self.target_rate, RAMPUP_DURATION_S,
+                    "smoke did not pass; rampup not started",
+                    executor="ramping-arrival-rate", start_rate=RAMPUP_START_RATE,
                 )
-                record["stages"].append(warmup)
-                self.stage_records.append(warmup)
-                load_name = f"load{self.profile}"
-                load_stage = self.not_run_stage(
-                    load_name, self.target_rate, LOAD_DURATION_S,
+                mark_not_run(
+                    f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
                     "smoke did not pass; load not started",
                 )
-                record["stages"].append(load_stage)
-                self.stage_records.append(load_stage)
+                mark_not_run(
+                    "rampdown", 0, RAMPDOWN_DURATION_S,
+                    "smoke did not pass; rampdown not started",
+                    executor="ramping-arrival-rate", start_rate=self.target_rate,
+                )
                 measurement_reasons.append(
-                    "smoke did not pass; warmup and load not started"
+                    "smoke did not pass; warmup, rampup, load and rampdown not started"
                 )
             else:
                 record["cpu_pre_warmup"] = self.verify_round_cpus()
@@ -2101,34 +2390,72 @@ class Runner:
                     "warmup", WARMUP_RATE, WARMUP_DURATION_S,
                     self.warmup_prefix, WARMUP_PRE_VUS, WARMUP_MAX_VUS,
                 )
-                record["stages"].append(warmup)
-                self.stage_records.append(warmup)
-                self.print_stage(warmup)
+                append_stage(warmup)
                 if not warmup.get("complete"):
-                    load_name = f"load{self.profile}"
-                    load_stage = self.not_run_stage(
-                        load_name, self.target_rate, LOAD_DURATION_S,
+                    mark_not_run(
+                        "rampup", self.target_rate, RAMPUP_DURATION_S,
+                        "warmup did not pass; rampup not started",
+                        executor="ramping-arrival-rate", start_rate=RAMPUP_START_RATE,
+                    )
+                    mark_not_run(
+                        f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
                         "warmup did not pass; load not started",
                     )
-                    record["stages"].append(load_stage)
-                    self.stage_records.append(load_stage)
+                    mark_not_run(
+                        "rampdown", 0, RAMPDOWN_DURATION_S,
+                        "warmup did not pass; rampdown not started",
+                        executor="ramping-arrival-rate", start_rate=self.target_rate,
+                    )
                     measurement_reasons.append(
-                        "warmup did not pass; load not started"
+                        "warmup did not pass; rampup, load and rampdown not started"
                     )
                 else:
-                    record["cpu_pre_load"] = self.verify_round_cpus()
-                    load_stage = self.stage_record(
-                        f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
-                        self.load_prefix, MAX_VUS, MAX_VUS,
+                    record["cpu_pre_rampup"] = self.verify_round_cpus()
+                    rampup = self.stage_record(
+                        "rampup", self.target_rate, RAMPUP_DURATION_S,
+                        self.rampup_prefix, MAX_VUS, MAX_VUS,
+                        executor="ramping-arrival-rate",
+                        start_rate=RAMPUP_START_RATE,
                     )
-                    record["stages"].append(load_stage)
-                    self.stage_records.append(load_stage)
-                    self.print_stage(load_stage)
-                    if not load_stage.get("complete"):
-                        measurement_reasons.append(
-                            "load stage incomplete: "
-                            + "; ".join(load_stage.get("incomplete_reasons", []))
+                    append_stage(rampup)
+                    if not rampup.get("complete"):
+                        mark_not_run(
+                            f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
+                            "rampup did not pass; load not started",
                         )
+                        mark_not_run(
+                            "rampdown", 0, RAMPDOWN_DURATION_S,
+                            "rampup did not pass; rampdown not started",
+                            executor="ramping-arrival-rate", start_rate=self.target_rate,
+                        )
+                        measurement_reasons.append(
+                            "rampup did not pass; load and rampdown not started"
+                        )
+                    else:
+                        record["cpu_pre_load"] = self.verify_round_cpus()
+                        load_stage = self.stage_record(
+                            f"load{self.profile}", self.target_rate, LOAD_DURATION_S,
+                            self.load_prefix, MAX_VUS, MAX_VUS,
+                        )
+                        append_stage(load_stage)
+                        if not load_stage.get("complete"):
+                            measurement_reasons.append(
+                                "load stage incomplete: "
+                                + "; ".join(load_stage.get("incomplete_reasons", []))
+                            )
+                        record["cpu_pre_rampdown"] = self.verify_round_cpus()
+                        rampdown = self.stage_record(
+                            "rampdown", 0, RAMPDOWN_DURATION_S,
+                            self.rampdown_prefix, MAX_VUS, MAX_VUS,
+                            executor="ramping-arrival-rate",
+                            start_rate=self.target_rate,
+                        )
+                        append_stage(rampdown)
+                        if not rampdown.get("complete"):
+                            measurement_reasons.append(
+                                "rampdown stage incomplete: "
+                                + "; ".join(rampdown.get("incomplete_reasons", []))
+                            )
         except (RunError, PreconditionError, OSError, CpuPlanError) as exc:
             # Safety/environment failure: stop the sequence, preserve volumes.
             fatal_reasons.append(f"{type(exc).__name__}: {exc}")
@@ -2138,6 +2465,12 @@ class Runner:
             interrupt_exit = exc.code if isinstance(exc.code, int) and exc.code else 1
             fatal_reasons.append("interrupted by signal")
             record["interrupted"] = True
+        except Exception as exc:
+            # Keep the round and its completed stage records instead of letting
+            # the outer fallback replace them with an empty stage list.
+            fatal_reasons.append(
+                f"unexpected {type(exc).__name__}: {exc}"
+            )
         finally:
             self.ensure_stage_markers(
                 record, fatal_reasons or measurement_reasons
@@ -2153,7 +2486,9 @@ class Runner:
                 )
             load_records = [
                 stage for stage in record["stages"]
-                if stage.get("stage", "").startswith("load") and not stage.get("not_run")
+                if stage.get("stage", "").startswith("load")
+                and not stage.get("not_run")
+                and stage.get("k6_cpu")
             ]
             if load_records:
                 load_record = load_records[0]
@@ -2335,6 +2670,28 @@ class Runner:
                     "real_payment_path": True,
                     "requires_success_before_measurement": True,
                 },
+                "rampup": {
+                    "start_rps": RAMPUP_START_RATE,
+                    "target_rps": self.target_rate,
+                    "duration_s": RAMPUP_DURATION_S,
+                    "executor": "ramping-arrival-rate",
+                    "pre_vus": MAX_VUS,
+                    "max_vus": MAX_VUS,
+                    "tolerance_ratio": RAMP_TOLERANCE_RATIO,
+                    "separate_prefix": True,
+                    "requires_success_before_measurement": True,
+                },
+                "rampdown": {
+                    "start_rps": self.target_rate,
+                    "target_rps": 0,
+                    "duration_s": RAMPDOWN_DURATION_S,
+                    "executor": "ramping-arrival-rate",
+                    "pre_vus": MAX_VUS,
+                    "max_vus": MAX_VUS,
+                    "tolerance_ratio": RAMP_TOLERANCE_RATIO,
+                    "separate_prefix": True,
+                    "errors_fail_round": True,
+                },
                 "rounds": self.rounds,
                 "fresh_database_each_round": True,
                 "no_rerun": True,
@@ -2406,7 +2763,14 @@ class Runner:
             },
             "diagnostics": {
                 "pg_sampler": False,
-                "commit_tracer": False,
+                "commit_tracer": bool(self.db_timing_diagnostics),
+                "db_timing_diagnostics": self.db_timing_diagnostics,
+                "run_kind": (
+                    "diagnostic" if self.db_timing_diagnostics else "formal"
+                ),
+                "comparable_with_formal_baseline": (
+                    not self.db_timing_diagnostics
+                ),
                 "periodic_pool_trace": False,
                 "app_pool_config": "one benchmark-build startup line only; no per-query or periodic stream",
             },
@@ -2566,6 +2930,10 @@ def parse_args(argv):
                               f"(default: {DEFAULT_ARTIFACTS_ROOT})"))
     parser.add_argument("--check-cpu-plan", action="store_true",
                         help="validate the fixed k6/PostgreSQL/app CPU plan and exit without Docker")
+    parser.add_argument("--db-timing-diagnostics", action="store_true",
+                        help=("opt in to the four database timing histograms; the "
+                              "resulting run is marked diagnostic and is not "
+                              "comparable with a formal baseline"))
     return parser.parse_args(argv)
 
 

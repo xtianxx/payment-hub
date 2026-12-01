@@ -165,20 +165,25 @@ docker compose -f deploy/compose.observability.yaml up -d prometheus grafana
 
 `metrics_store.py view` 复制前后校验归档哈希不变，副本已存在且非空时拒绝；归档目录本身是唯一长期保留的数据，回看只读副本。`archive` 与 `view` 都会打印“源目录树哈希/目标目录树哈希”和文件数：回看时输出的归档哈希必须与归档时一致，两次输出可直接对照。不要用自写脚本比较哈希，算法包含路径边界和逐文件摘要，手写版本会与脚本不一致。
 
-打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选该次运行的时间窗。Grafana 为回环匿名只读，已关闭 basic auth 和登录表单，不需要登录。
+打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选**某一轮 `load200` 的 300 秒测量窗口**（不要选整次运行的时间窗，否则会混入升降载和轮间间隙）。Grafana 为回环匿名只读，已关闭 basic auth 和登录表单，不需要登录。
 
 回看配置使用空抓取目标，并设置较长的保留时间，避免 Prometheus 打开归档副本时删除过期块。同一个副本只能被一个 Prometheus 实例使用。
 
 ## 7. 导出查询结果
 
+逐轮验收时按轮导出（只取该轮 `load200` 的 300 秒窗口）：
+
 ```bash
-python3 tests/benchmark/export_metrics.py \
-  --prometheus http://127.0.0.1:9090 \
-  --run-dir "$RUN_DIR" \
-  --out "$RUN_DIR/metrics-export"
+for r in 1 2 3 4 5; do
+  python3 tests/benchmark/export_metrics.py \
+    --prometheus http://127.0.0.1:9090 \
+    --run-dir "$RUN_DIR" \
+    --round "$r" \
+    --out "$RUN_DIR/metrics-export/round-$r"
+done
 ```
 
-导出内容包括接口速率、5xx 比例、整轮 P95、连接池利用率和等待、PostgreSQL 事务与锁等待等契约查询。`metrics-export/` 下每个查询一份 CSV，并有一份记录时间窗和 PromQL 的 JSON 汇总。
+导出内容包括接口速率、5xx 比例、整轮 P95、连接池利用率和等待、PostgreSQL 事务与锁等待等契约查询。`metrics-export/round-N/` 下每个查询一份 CSV，并有一份记录时间窗和 PromQL 的 JSON 汇总。不传 `--round` 时导出全运行窗口，包含升载/降载和轮间间隙，不能直接用于单轮验收。
 
 退出码：`0` 成功；`2` 参数或 IO 错误；`4` Prometheus 不可达。
 
@@ -310,6 +315,8 @@ fi
 | 第二个运行无法启动 | 查看 `/tmp/payment-hub-load.lock`（固定路径）的持有者；锁是主机级、与 `--artifacts-dir` 无关，因为 `55432`/`9091` 是主机级固定资源，不同证据目录的运行也不能并发 |
 
 ## 实跑记录
+
+> 历史记录：本节数据来自 2026-11-26 的旧协议（测量 120 秒、每轮约 24,000 笔、无升降载阶段）。当前协议已改为测量 300 秒、每轮 60,000 笔，并在前后加入升载/降载，下面的数字只作历史留存，不与新协议结果直接比较。
 
 2026-11-26 在 Linux 16 vCPU 环境完整执行本流程一次（guest CPU 亲和：k6 `0-1`、PostgreSQL `2-5`、应用 `6-9`）：
 

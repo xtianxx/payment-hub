@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"payment-hub/internal/metrics"
 	"payment-hub/internal/payment"
 )
 
@@ -54,6 +55,7 @@ type Channel struct {
 	db              DB
 	hooks           *Hooks
 	resultGenerator func(payment.MockPaymentRequest) payment.Result
+	dbMetrics       *metrics.DBMetrics
 }
 
 var _ payment.MockPayer = (*Channel)(nil)
@@ -63,6 +65,15 @@ var _ payment.MockPayer = (*Channel)(nil)
 // currency, or order number.
 func NewChannel(db DB, hooks *Hooks) *Channel {
 	return newChannel(db, hooks, defaultMockResult)
+}
+
+// NewChannelWithMetrics also records the mock_payment transaction histograms.
+// A metrics-disabled runtime passes nil and keeps the original transaction
+// behavior without extra context values.
+func NewChannelWithMetrics(db DB, hooks *Hooks, dbMetrics *metrics.DBMetrics) *Channel {
+	channel := newChannel(db, hooks, defaultMockResult)
+	channel.dbMetrics = dbMetrics
+	return channel
 }
 
 // newChannel is the private test seam for injecting an explicit result. The
@@ -180,10 +191,17 @@ func (c *Channel) Pay(ctx context.Context, request payment.MockPaymentRequest) (
 }
 
 func (c *Channel) insertMockTransaction(ctx context.Context, candidate payment.MockTransaction) (payment.MockTransaction, bool, error) {
-	tx, err := c.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	beginCtx, transaction := c.dbMetrics.BeginTransaction(ctx, metrics.TransactionOperationMockPayment)
+	tx, err := c.db.BeginTx(beginCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		transaction.BeginFailed()
 		return payment.MockTransaction{}, false, payment.ErrUnavailable
 	}
+	if tx == nil {
+		transaction.BeginFailed()
+		return payment.MockTransaction{}, false, payment.ErrUnavailable
+	}
+	transaction.BeginSucceeded()
 
 	txClosed := false
 	defer func() {
@@ -191,7 +209,7 @@ func (c *Channel) insertMockTransaction(ctx context.Context, candidate payment.M
 			// Rollback shares the same complete database window as the SQL,
 			// commit, and read-back. A deadline expiry may close the connection;
 			// pgxpool still releases its lease.
-			_ = tx.Rollback(ctx)
+			transaction.RollbackDiscard(ctx, tx)
 		}
 	}()
 
@@ -205,19 +223,19 @@ func (c *Channel) insertMockTransaction(ctx context.Context, candidate payment.M
 	)
 	stored, found, err := scanMockTransaction(row)
 	if err != nil {
-		_ = tx.Rollback(ctx)
+		_ = transaction.Rollback(ctx, tx)
 		txClosed = true
 		return payment.MockTransaction{}, false, payment.ErrUnavailable
 	}
 	if !found {
 		// ON CONFLICT (platform_reference_id) did nothing. Roll back the empty
 		// transaction before the independent read of the existing fact.
-		_ = tx.Rollback(ctx)
+		_ = transaction.Rollback(ctx, tx)
 		txClosed = true
 		return payment.MockTransaction{}, false, nil
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := transaction.Commit(ctx, tx); err != nil {
 		txClosed = true
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			// PostgreSQL explicitly rolled the transaction back. There is no

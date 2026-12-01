@@ -116,7 +116,7 @@ export PROMETHEUS_CONFIG_FILE="$PWD/deploy/observability/prometheus.view.yml"
 docker compose -f deploy/compose.observability.yaml up -d prometheus grafana
 ```
 
-打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选该次运行的时间窗。看板包含 HTTP 速率/错误率/P95、连接池利用率与等待、PostgreSQL 事务/锁等待/缓存/临时文件/检查点、Go 资源（goroutine、堆使用量、GC 次数速率与平均暂停、进程 CPU 速率、常驻内存），以及 `up`/`pg_up` 抓取状态。
+打开 `http://127.0.0.1:3000`，选择预置看板“Payment Hub 压测总览”，时间范围选**某一轮 `load200` 的 300 秒测量窗口**（“整轮 P95”面板按所选范围计算）。选整次运行的时间窗会把升载、降载和轮间间隙一起算进去，不能用于单轮验收。看板包含 HTTP 速率/错误率/P95、连接池利用率与等待、PostgreSQL 事务/锁等待/缓存/临时文件/检查点、Go 资源（goroutine、堆使用量、GC 次数速率与平均暂停、进程 CPU 速率、常驻内存），以及 `up`/`pg_up` 抓取状态。
 
 **资源指标查询**
 
@@ -141,16 +141,77 @@ python3 tests/benchmark/verify_grafana.py --timeout 90
 
 该脚本用临时容器验证 provisioning，不拉取镜像，结束时只删除本次创建的容器。若 13.2.7 加载失败，先尝试 `--image grafana/grafana:12.4.16`，仍失败则评估改用 V2 看板格式，并记录决策。
 
-## 7. 导出查询结果
+### 回看数据库耗时
+
+四组数据库耗时直方图默认关闭，正式五轮 runner 也不继承诊断开关。单独启动隔离 Mock 应用时，将下列变量设在**应用进程**上（端口选择非正式基准使用的空闲回环端口）：
 
 ```bash
-python3 tests/benchmark/export_metrics.py \
-  --run-dir "$RUN_DIR" \
-  --prometheus http://127.0.0.1:9090 \
-  --out "$RUN_DIR/metrics-export"
+export PAYMENT_HUB_METRICS_ADDR=127.0.0.1:19091
+export PAYMENT_HUB_DB_TIMING_DIAGNOSTICS=1
+# 带原有测试库、监听地址与测试凭据启动本地 Payment Hub。
 ```
 
-整体时间窗取所有 `load200` 阶段的最早开始到最晚结束；整轮 P95 的 `$__range` 会替换为该窗口秒数。每个契约查询写一份 CSV（`metric,labels,timestamp,value`），并写 `queries.json` 记录时间窗、PromQL 和样本数。
+然后运行[独立冒烟或短试跑](payment-create-baseline.md#先独立冒烟或试跑)。无需 Grafana，直接从应用获取累计直方图：
+
+```bash
+curl -fsS http://127.0.0.1:19091/metrics |
+  grep -E '^payment_hub_db_(pool_(acquire|hold)|transaction|commit)_duration_seconds_(bucket|sum|count)'
+```
+
+如果 Prometheus 抓取了这个诊断应用，可在总览的数据库耗时诊断区对齐 HTTP P99 和数据库各阶段的时间窗，再看样本速率：
+
+1. **获取连接变慢**：同时看池使用量、空池等待和建立中的连接，区分排队与建连。长时间未归还的连接只会先体现在使用量，不会立即出现在归还耗时的分布里。
+2. **持有连接和事务一起变慢，COMMIT 稳定**：优先查事务执行路径，结合已有数据库锁等待指标。创建订单、Mock 记账、保存支付观察结果要分开比较。
+3. **COMMIT 变慢**：表示应用观察到提交调用变慢，不等同于 WAL 同步变慢。可以叠加下节的 PostgreSQL 诊断，对齐时间窗判断是否有相关等待或 I/O 变化。
+
+短次冒烟优先在压测前后各保存一次 `/metrics`，对比 `_count` 和 `_bucket` 的增量。Prometheus 每 5 秒抓取一次，极短运行或样本很少时，窗口分位数可能无数据或不稳定。没有开启并采集诊断指标的运行，看板上的对应面板会显示无数据；这些指标不是逐笔明细，也未加入固定 CSV/JSON 导出清单。
+
+改动计时埋点后，可把已迁移的独立回环测试库连接串注入 `PAYMENT_HUB_METRICS_TEST_DATABASE_URL`，运行 `go test -tags=metricsintegration ./internal/metrics -run '^TestDBMetricsIntegration$' -count=1 -v`，复核连接池耗尽、事务内行锁和提交失败的计时边界。未设置连接串时此测试跳过。
+
+### 按需采集 PostgreSQL WAL、等待事件和 I/O
+
+这是**独立诊断跑**，不要与正式五轮或使用相同端口的回看并行。先准备隔离的 PostgreSQL 16 测试实例，监听 `127.0.0.1:55432`，把迁移和负载都指向 `payment_hub_diagnostics`（等待事件只统计此库）。在该实例中准备与[第 1 节](#1-准备凭据和容器身份)密码文件匹配的 `postgres_exporter` 只读登录角色，授予 `pg_monitor`，并允许它连接 `postgres` 库。只在需要耗时指标时，为**该隔离实例**在启动前配置 `track_wal_io_timing=on`、`track_io_timing=on`；诊断采集不会修改数据库设置，也不需要变动 `fsync` 或 `synchronous_commit`。
+
+确保 `9090`、`9187` 空闲，沿用上文的主机 UID/GID 和监控密码文件设置。启动时为本次诊断创建新目录：
+
+```bash
+export PROMETHEUS_DATA_DIR="$(mktemp -d /tmp/opencode/payment-hub-pg-diag.XXXXXXXX)"
+export PROMETHEUS_CONFIG_FILE="$PWD/deploy/observability/prometheus.yml"
+docker compose -p payment-hub-pg-diagnostics \
+  -f deploy/compose.observability.yaml \
+  -f deploy/compose.observability.diagnostics.yaml \
+  up -d prometheus postgres-exporter
+```
+
+随后运行独立 `smoke` 或 `trial`。若也开启了应用侧诊断并希望在同一个 Prometheus 里对照，本次应用的指标地址应设为配置中的 `127.0.0.1:9091`（确认端口空闲，不是前节仅演示直接读取的 `19091`）。
+
+**无需 Grafana。** 可查看 exporter 当前的诊断样本，或使用 Prometheus API 查询累计量和速率：
+
+```bash
+curl -fsS http://127.0.0.1:9187/metrics | grep '^pg_diagnostics_'
+curl -fsSG http://127.0.0.1:9090/api/v1/query \
+  --data-urlencode 'query=pg_diagnostics_wait_active_sessions{job="postgres"}[1m]'
+```
+
+WAL 与 I/O 是**整个实例**的累计统计；等待数量是每次抓取时的快照，不是等待时长。I/O `writeback` 是请求写回的块数，不等于 `fsync` 次数。计时关闭、不适用或滚动窗口内没有对应操作时，平均耗时面板应无数据。短负载最好前后各读一次 exporter；看时序曲线时建议让采集覆盖负载前后，5 秒间隔可能漏掉短等待。固定 CSV 导出清单不变，已抓取的时序保存在本次的 `PROMETHEUS_DATA_DIR`。
+
+要看图，停压后确认 `3000` 空闲，用相同前缀执行 `up -d grafana`，打开总览的「PostgreSQL 按需诊断」区。结束后，用相同项目名和两个 `-f` 文件执行 `down`（不要加 `-v`），保留该次时序数据。
+
+## 7. 导出查询结果
+
+逐轮验收时按轮导出（`--round` 只取该轮 `load200` 的 300 秒窗口）：
+
+```bash
+for r in 1 2 3 4 5; do
+  python3 tests/benchmark/export_metrics.py \
+    --run-dir "$RUN_DIR" \
+    --prometheus http://127.0.0.1:9090 \
+    --round "$r" \
+    --out "$RUN_DIR/metrics-export/round-$r"
+done
+```
+
+不传 `--round` 时导出全运行窗口（最早 `load200` 开始到最晚结束），其中包含升载、降载和轮间间隙；该窗口的整轮 P95 不能直接用于单轮验收。每个契约查询写一份 CSV（`metric,labels,timestamp,value`），并写 `queries.json` 记录窗口、PromQL 和样本数。
 
 退出码：`0` 成功；`2` 参数、summary 或 IO 错误（输出目录已存在且非空会拒绝）；`4` Prometheus 不可达或查询失败（整体不落地）。
 

@@ -1,0 +1,16 @@
+# 诊断指标 overlay：在基础观测栈上只替换 postgres-exporter 的自定义查询文件。
+#
+# 用法（必须与基础文件一起使用）：
+#   docker compose -f deploy/compose.observability.yaml \
+#     -f deploy/compose.observability.diagnostics.yaml up -d postgres-exporter
+#
+# 本文件不覆盖镜像、数据源、只读监控凭据、回环端口和 collector 开关；这些
+# 配置全部继承 deploy/compose.observability.yaml。默认观测栈不会加载本文件，
+# 也不会加载 postgres-exporter-diagnostics-queries.yaml。
+services:
+  postgres-exporter:
+    volumes:
+      - type: bind
+        source: ./observability/postgres-exporter-diagnostics-queries.yaml
+        target: /etc/postgres-exporter/queries.yaml
+        read_only: true

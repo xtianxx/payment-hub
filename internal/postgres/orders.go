@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"payment-hub/internal/metrics"
 	"payment-hub/internal/payment"
 )
 
@@ -56,21 +57,29 @@ type queryRower interface {
 
 // Store is the PostgreSQL persistence implementation of the payment ports.
 type Store struct {
-	db    DB
-	hooks *Hooks
+	db        DB
+	hooks     *Hooks
+	dbMetrics *metrics.DBMetrics
 }
 
-// NewStore returns a Store using the supplied narrow database handle. A nil
+// NewStore returns a Store without database transaction instrumentation. A nil
 // database makes the port methods report ErrUnavailable; nil hooks are
 // normalized to a safe no-op.
 func NewStore(db DB, hooks *Hooks) *Store {
+	return NewStoreWithMetrics(db, hooks, nil)
+}
+
+// NewStoreWithMetrics also records the register_order and save_observation
+// transaction histograms. A metrics-disabled runtime passes nil and keeps the
+// original transaction behavior without extra context values.
+func NewStoreWithMetrics(db DB, hooks *Hooks, dbMetrics *metrics.DBMetrics) *Store {
 	if isNilDB(db) {
 		db = nil
 	}
 	if hooks == nil {
 		hooks = NewHooks(nil)
 	}
-	return &Store{db: db, hooks: hooks}
+	return &Store{db: db, hooks: hooks, dbMetrics: dbMetrics}
 }
 
 func isNilDB(db DB) bool {
@@ -117,17 +126,21 @@ func (s *Store) RegisterOrder(ctx context.Context, input payment.RegisterOrderIn
 	orderID := payment.PaymentOrderID(payment.NewUUIDv4())
 	registeredAt := time.Now().UTC().Truncate(time.Microsecond)
 
-	tx, err := s.db.BeginTx(opCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	beginCtx, transaction := s.dbMetrics.BeginTransaction(opCtx, metrics.TransactionOperationRegisterOrder)
+	tx, err := s.db.BeginTx(beginCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		transaction.BeginFailed()
 		return payment.RegisterOrderResult{}, payment.ErrUnavailable
 	}
 	if tx == nil {
+		transaction.BeginFailed()
 		return payment.RegisterOrderResult{}, payment.ErrUnavailable
 	}
+	transaction.BeginSucceeded()
 	// Rollback is registered after cancel so it runs before cancel and uses the
 	// same still-live operation deadline. ErrTxClosed after a commit is
 	// expected and ignored.
-	defer tx.Rollback(opCtx)
+	defer transaction.RollbackDiscard(opCtx, tx)
 
 	order, err := scanPaymentOrder(tx.QueryRow(opCtx, registerOrderInsertSQL,
 		string(orderID),
@@ -142,12 +155,12 @@ func (s *Store) RegisterOrder(ctx context.Context, input payment.RegisterOrderIn
 	))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return s.reuseRegisteredOrder(opCtx, input, tx)
+			return s.reuseRegisteredOrder(opCtx, input, tx, transaction)
 		}
 		return payment.RegisterOrderResult{}, classifyRegistrationError(err)
 	}
 
-	if err := tx.Commit(opCtx); err != nil {
+	if err := transaction.Commit(opCtx, tx); err != nil {
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			return payment.RegisterOrderResult{}, payment.ErrUnavailable
 		}
@@ -170,8 +183,8 @@ func (s *Store) RegisterOrder(ctx context.Context, input payment.RegisterOrderIn
 // existing order through an independent committed query. Reuse is returned
 // only after the insert transaction has ended and the old row was read
 // reliably.
-func (s *Store) reuseRegisteredOrder(ctx context.Context, input payment.RegisterOrderInput, tx pgx.Tx) (payment.RegisterOrderResult, error) {
-	if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+func (s *Store) reuseRegisteredOrder(ctx context.Context, input payment.RegisterOrderInput, tx pgx.Tx, transaction *metrics.Transaction) (payment.RegisterOrderResult, error) {
+	if err := transaction.Rollback(ctx, tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
 		return payment.RegisterOrderResult{}, payment.ErrUnavailable
 	}
 	order, found, err := s.readOrderByBusinessKeyScoped(ctx, input.ClientID, input.BusinessOrderNo)
