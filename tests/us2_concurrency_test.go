@@ -292,4 +292,8 @@ func TestUS2Concurrency(t *testing.T) {
 		MixedWaiterCount: uint(mixedWaiterCount),
 	}
 	us2FinalizeScenario(t, artifacts, facts, scenarioName, observer, process, harness.Counts{Payment: 1, Query: 0}, []uint64{1}, checks)
+
+	t.Run("retry_before_release", func(t *testing.T) {
+		us2RunRetryBeforeRelease(t, pool, repoRoot, dsn, runID, binary)
+	})
 }

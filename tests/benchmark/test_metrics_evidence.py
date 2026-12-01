@@ -492,6 +492,60 @@ class MetricsEvidenceTest(unittest.TestCase):
             )
         )
 
+    def test_300s_window_uses_59_expected_and_skips_ramps(self):
+        document = make_summary(rounds=1, requested=1, duration=300.0)
+        stages = document["rounds"][0]["stages"]
+        load = next(stage for stage in stages if stage["stage"] == "load200")
+        start = load["k6_started_epoch"]
+        end = load["k6_finished_epoch"]
+        stages.insert(
+            0,
+            {
+                "stage": "rampup",
+                "k6_started_epoch": start - 40,
+                "k6_finished_epoch": start - 20,
+            },
+        )
+        stages.append(
+            {
+                "stage": "rampdown",
+                "k6_started_epoch": end,
+                "k6_finished_epoch": end + 30,
+            }
+        )
+        self.write_summary_document(document)
+
+        with fake_prometheus(
+            up_observed=59,
+            up_1=59,
+            exporter_observed=59,
+            exporter_up_1=59,
+            pg_observed=59,
+            pg_up_1=59,
+        ) as (base_url, state):
+            result = self.run_cli(base_url, timeout="5")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stage = self.read_evidence()["stages"][0]
+        self.assertEqual(stage["scrapes"]["expected"], 59)
+        self.assertEqual(
+            stage["window"]["start_utc"],
+            check_metrics_evidence.utc_iso(start),
+        )
+        self.assertEqual(
+            stage["window"]["end_utc"],
+            check_metrics_evidence.utc_iso(end),
+        )
+        queries = [
+            request[1]
+            for request in state.requests
+            if request[0] == "query"
+        ]
+        self.assertIn('sum_over_time(up{job="payment-hub"}[300s])', queries)
+        self.assertFalse(
+            any("[20s]" in query or "[30s]" in query for query in queries)
+        )
+
     def test_missing_stage_marks_overall_incomplete(self):
         self.write_summary(
             rounds=5, requested=5, missing_load_rounds=(3,)

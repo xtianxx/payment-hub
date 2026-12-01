@@ -28,6 +28,13 @@ type poolStatsProvider interface {
 	BusinessPoolStats() metrics.PoolStats
 }
 
+// databaseMetricsProvider exposes the tracer-owned histograms for the same
+// runtime pool. Only the production database wrapper implements it; test
+// fakes and metrics-disabled runtimes leave business instrumentation nil.
+type databaseMetricsProvider interface {
+	DatabaseMetrics() *metrics.DBMetrics
+}
+
 // businessPool resolves the production pool from the already-open runtime
 // database. A missing provider, a nil provider result, or a nil database is a
 // startup failure and must never fall back to a readyz-only runtime.
@@ -75,8 +82,12 @@ func productionNewBusiness(ctx context.Context, db runtimeDatabase, testMode *Te
 	if err != nil {
 		return nil, nil, err
 	}
-	store := postgres.NewStore(pool, testMode.PostgresHooks())
-	channel := mock.NewChannel(pool, testMode.MockHooks())
+	var dbMetrics *metrics.DBMetrics
+	if provider, ok := db.(databaseMetricsProvider); ok && provider != nil {
+		dbMetrics = provider.DatabaseMetrics()
+	}
+	store := postgres.NewStoreWithMetrics(pool, testMode.PostgresHooks(), dbMetrics)
+	channel := mock.NewChannelWithMetrics(pool, testMode.MockHooks(), dbMetrics)
 	submitter := payment.NewSubmitter(store, store, store, channel, ctx)
 	query := payment.NewQueryService(store, store, channel, ctx)
 	return submitter, query, nil

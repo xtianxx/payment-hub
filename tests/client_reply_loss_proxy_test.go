@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,6 +86,7 @@ type clientReplyLossProxy struct {
 	mu             sync.Mutex
 	swallowed      bool
 	swallowedCount int
+	nextIndex      uint64
 	exchanges      []clientReplyLossProxyExchange
 }
 
@@ -176,6 +178,13 @@ func (p *clientReplyLossProxy) Snapshot() clientReplyLossProxyAudit {
 	defer p.mu.Unlock()
 	exchanges := make([]clientReplyLossProxyExchange, len(p.exchanges))
 	copy(exchanges, p.exchanges)
+	// Indexes are reserved on request arrival, but exchanges are appended only
+	// after their evidence is complete (for example, after Close records
+	// Closed/Failure). A retry can therefore finish recording before the
+	// swallowed request; sort by arrival index so evidence order stays stable.
+	sort.Slice(exchanges, func(i, j int) bool {
+		return exchanges[i].Index < exchanges[j].Index
+	})
 	upstream := ""
 	if p.upstream != nil {
 		upstream = p.upstream.String()
@@ -191,7 +200,6 @@ func (p *clientReplyLossProxy) Snapshot() clientReplyLossProxyAudit {
 
 func (p *clientReplyLossProxy) record(exchange clientReplyLossProxyExchange) {
 	p.mu.Lock()
-	exchange.Index = len(p.exchanges) + 1
 	p.exchanges = append(p.exchanges, exchange)
 	p.mu.Unlock()
 }
@@ -199,6 +207,7 @@ func (p *clientReplyLossProxy) record(exchange clientReplyLossProxyExchange) {
 func (p *clientReplyLossProxy) handle(w http.ResponseWriter, r *http.Request) {
 	started := time.Now().UTC()
 	exchange := clientReplyLossProxyExchange{
+		Index:     int(atomic.AddUint64(&p.nextIndex, 1)),
 		Method:    clientReplyLossSafeMethod(r.Method),
 		Path:      clientReplyLossSafePath(r.URL.Path),
 		StartedAt: started,
@@ -794,6 +803,27 @@ func TestClientReplyLossProxyWhitelistsEvidenceStrings(t *testing.T) {
 	}
 	if bytes.Contains(encoded, []byte(secret)) || bytes.Contains(encoded, []byte("query_secret")) {
 		t.Fatal("client reply loss proxy evidence retained external path/content-type/query strings")
+	}
+}
+
+func TestClientReplyLossProxySnapshotOrdersByArrivalIndex(t *testing.T) {
+	proxy := &clientReplyLossProxy{}
+	// A retry can finish recording before the swallowed request; indexes are
+	// reserved on arrival, so Snapshot must still return arrival order.
+	proxy.record(clientReplyLossProxyExchange{Index: 2, Method: http.MethodGet})
+	proxy.record(clientReplyLossProxyExchange{Index: 1, Method: http.MethodPost})
+	audit, err := json.Marshal(proxy.Snapshot())
+	if err != nil {
+		t.Fatalf("snapshot encoding failed: %v", err)
+	}
+	var decoded clientReplyLossProxyAudit
+	if err := json.Unmarshal(audit, &decoded); err != nil {
+		t.Fatalf("snapshot decoding failed: %v", err)
+	}
+	if len(decoded.Exchanges) != 2 ||
+		decoded.Exchanges[0].Index != 1 || decoded.Exchanges[0].Method != http.MethodPost ||
+		decoded.Exchanges[1].Index != 2 || decoded.Exchanges[1].Method != http.MethodGet {
+		t.Fatalf("snapshot did not restore arrival order: %+v", decoded.Exchanges)
 	}
 }
 

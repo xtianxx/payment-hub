@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"payment-hub/internal/metrics"
 	"payment-hub/internal/payment"
 )
 
@@ -89,17 +90,21 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		return s.reuseCommittedObservation(opCtx, observation, existingRecord)
 	}
 
-	tx, err := s.db.BeginTx(opCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	beginCtx, transaction := s.dbMetrics.BeginTransaction(opCtx, metrics.TransactionOperationSaveObservation)
+	tx, err := s.db.BeginTx(beginCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
+		transaction.BeginFailed()
 		return payment.SaveObservationResult{}, payment.ErrUnavailable
 	}
 	if tx == nil {
+		transaction.BeginFailed()
 		return payment.SaveObservationResult{}, payment.ErrUnavailable
 	}
+	transaction.BeginSucceeded()
 	// Rollback is registered after cancel so it runs before cancel and uses the
 	// same still-live operation deadline. ErrTxClosed after a commit is
 	// expected and ignored.
-	defer tx.Rollback(opCtx)
+	defer transaction.RollbackDiscard(opCtx, tx)
 
 	order, err := scanPaymentOrder(tx.QueryRow(opCtx, selectOrderByIDForUpdateSQL,
 		string(observation.PaymentOrderID), observation.ClientID))
@@ -118,7 +123,7 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		return payment.SaveObservationResult{}, payment.ErrUnavailable
 	}
 	if found {
-		if err := tx.Rollback(opCtx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		if err := transaction.Rollback(opCtx, tx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
 			return payment.SaveObservationResult{}, payment.ErrUnavailable
 		}
 		match, matchErr := observationMatchesRecord(observation, existingRecord, order)
@@ -161,7 +166,7 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 	}
 
 	if err := insertResultHandlingRecord(opCtx, tx, record); err != nil {
-		rollbackErr := tx.Rollback(opCtx)
+		rollbackErr := transaction.Rollback(opCtx, tx)
 		rollbackConfirmed := rollbackErr == nil
 		if isRecordPrimaryKeyConflict(err) {
 			if !rollbackConfirmed && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
@@ -191,7 +196,7 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		return payment.SaveObservationResult{}, classifySaveError(err)
 	}
 
-	if err := tx.Commit(opCtx); err != nil {
+	if err := transaction.Commit(opCtx, tx); err != nil {
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
 			if originalConfirmation != nil {
 				return traceSaveResult(originalConfirmation, payment.ErrTraceSaveFailed)
@@ -200,7 +205,7 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		}
 		// The commit outcome is unknown. End the transaction attempt and use
 		// the remaining deadline to verify the same record ID and scoped order.
-		_ = tx.Rollback(opCtx)
+		_ = transaction.Rollback(opCtx, tx)
 		result, readErr := s.readBackCommittedObservation(opCtx, observation)
 		if readErr == nil {
 			return result, nil

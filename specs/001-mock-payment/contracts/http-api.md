@@ -6,6 +6,8 @@
 
 **Spec**: [spec.md](../spec.md) | **Data Model**: [data-model.md](../data-model.md) | **Plan**: [plan.md](../plan.md)
 
+**机器可读摘要**: [openapi.yaml](./openapi.yaml) — 由本文派生，不改变业务语义；两者冲突时以本文为准。
+
 本文记录用户已确认的业务路径、鉴权身份、输入、响应、拒绝优先级、状态码及 HTTP 边界。范围限于下述三个业务入口，不生成应用实现、额外路由、服务器配置或可执行测试。
 
 ## 资源含义与命名

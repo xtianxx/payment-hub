@@ -35,6 +35,7 @@ tests/benchmark/correctness/
 
 - 背景和探针在 `mixed` 中两个 k6 场景同时启动；背景 200 RPS 不含探针，聚合约 210 个 POST/秒。它不是性能基准，不设延迟/吞吐阈值。全运行计划 6170 个订单、6340 个 POST；mixed 阶段 6300 个 POST/30s。
 - 探针每对通过 `http.batch` 同时发送两个相同订单、相同金额和币种的 POST；只证明 k6 客户端并发发送，不声称服务端每对请求实际在支付入口重叠；入口屏障由独立测试另做。
+- 入口屏障的确定性补充在 `tests/us2_concurrency_test.go` 的 `TestUS2Concurrency/retry_before_release`：首单在 `REGISTERED` 提交后持握，同单同参重试在放行前完整收到并核验为 `200 UNKNOWN`，随后首单 `201 SUCCEEDED`、`GET` 以同一支付 ID 返回 `SUCCEEDED` 且真实 Mock 恰一次；该子测试只补因果顺序，不替代 k6 的分布统计。该确定性复用路径要求响应不带 issue（不出现 `MOCK_RESULT_UNCONFIRMED`）。它有意不写入 `us2.json` 的固定场景报告，结果以顶层测试结果和 `scenarios/us2/retry_before_release` 下的独立产物为准；持握耗时在放行前记录，超过首单注册预算时以持握耗时断言失败（更长的卡顿会先触发屏障超时）。
 - 每对必须恰有一个 201、一个 200；两个响应同 `payment_id`，各自 `request_id` 唯一。201 必须 `SUCCEEDED`；200 允许 `SUCCEEDED` 或 `UNKNOWN`（可带受控的 `MOCK_RESULT_UNCONFIRMED`）。UNKNOWN 不要求必现，审计记录分布。
 - 每个订单最终 DB 只有一笔订单、一笔 Mock 交易和正确的创建确认记录；本轮成功事实下不允许额外渠道/处理记录。额外交易会被只读 SQL 全表检查捕获。
 - 审计分别校验 warmup、background、probe 的起发/完成/请求计数和 dropped；混合阶段另用逐迭代时间戳证明 background 与 probe 实际时间窗重叠，并证明 warmup 早于 mixed。不使用合计掩盖任一角色缺失。
@@ -337,9 +338,11 @@ tests/benchmark/run-k6.sh recovery \
 
 ## 11. 本批验收记录
 
-2026-11-29 在本地 k6 v2.4.0、真实应用进程和隔离 PostgreSQL 上执行以下场景。
-四次入口均退出 0，审计和资源清理通过。运行 ID 用于关联仓库外的原始证据；
-证据不入库，重新运行会生成新的 ID。
+2026-11-29 在本地 k6 v2.4.0、真实应用进程和隔离 PostgreSQL 上执行前四次入口，
+均退出 0；2026-12-01 以 Go 1.27.4 在提交 `8ee4556` 的干净工作区补充执行
+`client-loss --rounds 2`（应用组件在 Go 测试进程内组装，不使用部署二进制），
+同样退出 0。审计和资源清理全部通过。
+运行 ID 用于关联仓库外的原始证据；证据不入库，重新运行会生成新的 ID。
 
 | 场景 | 运行 ID | 已验证 |
 |---|---|---|
@@ -347,6 +350,7 @@ tests/benchmark/run-k6.sh recovery \
 | `correctness --scenario same_order_concurrency` | `6669ed339e49` | 20 组小批量、150 组叠加 200 RPS × 30 秒背景；每组一个 `201`、一个 `200`，同一支付 ID，只产生一笔渠道交易；6,000 笔背景订单对账通过。 |
 | `correctness --scenario same_order_amount_conflict` | `1740884a51de` | 同样的两阶段调度；170 组均为一个 `201`、一个 `409 PAYMENT_CONFLICT`。两种测试金额分别胜出 96/74 次，持久化金额逐笔等于胜出请求的原始金额；6,000 笔背景订单对账通过。 |
 | `recovery --rounds 2` | `feddb4744dc0723b6b9f7ac2f8a485de` | 单笔与带背景两轮均通过。观察器确认每轮目标单各一次付款、一次查证；背景 6,000 笔逐单一致，目标单重试和查单实际发生在背景窗口内。 |
+| `client-loss --rounds 2` | `42d6f0c379ffd40efd554098406ed7dd` | 单笔轮与背景轮均通过：目标首单 k6 观察到 `status=0`、`transport_error_code=1220`，代理完整读到上游 `201` 后零字节断连且只吞一次；同单同参重试与查单 `200` 且支付 ID 不变；背景 6,000 笔逐单一致，目标故障、重试、查单落在实际背景窗口内（窗口前/后包围成立，背景边界跳过 1 次，重叠 10 条仅作证据）；6,001 个订单的 Mock `Pay` 各 1 次；清理 0/0/0。 |
 
 同单同参与冲突的背景请求、探针均发往**同一应用实例**；但没有用屏障证明首单
 放行之前重试已返回。`recovery` 的故障在背景开始前注入，背景与恢复请求由**不同应用
@@ -386,8 +390,9 @@ tests/benchmark/run-k6.sh recovery \
   窗口后的真实背景记录包围；重叠条数只写入证据
   （`background_overlapping_records`），不作为成败条件。背景逐单 HTTP/DB/渠道/处理记录仍复用第 10
   节的严格集合审计；所有 6000+1 个订单的 Mock `Pay` 调用各自精确为 1，目标为 1；
-- `--rounds 1` 只跑单笔轮；第一轮失败不启动第二轮。完整 k6+PostgreSQL 运行由
-  负责人执行，不进入默认 `go test -tags=integration` 或正式基准。
+- `--rounds 1` 只跑单笔轮；第一轮失败不启动第二轮。完整 k6+PostgreSQL 运行为
+  负责人验收步骤，不进入默认 `go test -tags=integration` 或正式基准；本批已在
+  2026-12-01 执行一次 `--rounds 2`，见第 11 节。
 - 入口除退出码外还要求 `go-test.log` 出现每个预期顶层测试的 `--- PASS: <测试名>`；
   `go test -run` 无匹配时仍以 0 退出，不能据此记通过。
 
@@ -400,8 +405,10 @@ tests/benchmark/run-k6.sh client-loss \
 
 公开 shell 子命令 `recovery` 固定 `reply_loss`、`client-loss` 固定
 `client_reply_loss`，两者都会拒绝手工 `--scenario`（包括 argparse 前缀缩写和
-`--scenario=...`）。Python 直调 `run_k6_recovery.py` 仍保留 `--scenario`，
-默认 `reply_loss`，主要用于显式内部调用。
+`--scenario=...`），且这两个子命令的 `--help` 不再展示 `--scenario`；顶层
+`run-k6.sh --help` 与 `correctness` 帮助仍保留 correctness 的 `--scenario`。
+Python 直调 `run_k6_recovery.py` 仍保留 `--scenario`，默认 `reply_loss`，
+主要用于显式内部调用。
 
 入口仍固定为 `tests/benchmark/run-k6.sh`；`recovery` 子命令和默认参数行为保持
 不变。代理/验收护栏（非 201 不吞、只吞一次、重试放行、零字节断连、不跟随

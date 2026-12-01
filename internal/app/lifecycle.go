@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -84,6 +85,18 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	if metricsErr != nil {
 		return ErrRuntimeConfig
 	}
+	dbTimingDiagnostics, diagnosticsErr := resolveDBTimingDiagnostics(lookup)
+	if diagnosticsErr != nil {
+		return diagnosticsErr
+	}
+	if dbTimingDiagnostics && !metricsEnabled {
+		return fmt.Errorf(
+			"%w: %s=1 requires an explicitly configured %s",
+			ErrRuntimeConfig,
+			dbTimingDiagnosticsEnvName,
+			metricsAddrEnvName,
+		)
+	}
 	if metricsEnabled && deps.newMetricsRuntime == nil {
 		return ErrRuntimeConfig
 	}
@@ -102,7 +115,16 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	cleanupCtx, cancelCleanup := context.WithDeadline(ctx, startup.deadline)
 	defer cancelCleanup()
 
-	db, err := deps.openDatabase(startupCtx, databaseURL)
+	// Database timing diagnostics are an explicit opt-in and require the
+	// metrics listener to already be configured. The marker is passed through
+	// the existing context instead of widening the runtimeDeps openDatabase
+	// signature, so a normal metrics scrape installs neither tracer nor
+	// histograms.
+	openCtx := startupCtx
+	if dbTimingDiagnostics {
+		openCtx = withDatabaseInstrumentation(startupCtx)
+	}
+	db, err := deps.openDatabase(openCtx, databaseURL)
 	if err != nil {
 		logger.logStartupFailure(startup, LogStagePersistence, startupCtx.Err(), err)
 		return ErrStartup
