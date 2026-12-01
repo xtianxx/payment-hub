@@ -33,9 +33,9 @@ read -r -s -p '输入本地测试 API Key: ' PERF_API_KEY
 printf '\n'
 export PERF_API_KEY
 
-./tests/benchmark/run-k6.sh smoke
+./tests/benchmark/run-k6-stress.sh smoke
 # 冒烟通过后，再运行短试跑。
-./tests/benchmark/run-k6.sh trial --rate 50 --duration 10s --pre-vus 16 --max-vus 32
+./tests/benchmark/run-k6-stress.sh trial --rate 50 --duration 10s --pre-vus 16 --max-vus 32
 ```
 
 脚本要求 `k6` 已在 `PATH` 上。每次运行会生成新订单前缀、打印仓库外的摘要路径，并保留 k6 退出码。用 `--help` 查看参数；显式参数优先于环境变量。需要自行指定摘要路径时，可直接运行 JS 入口，分别用 `SMOKE_SUMMARY_PATH` 或 `TRIAL_SUMMARY_PATH`。
@@ -47,10 +47,10 @@ export PERF_API_KEY
 先准备独立测试库和只用 Mock 渠道的本地应用，按冒烟的方式设置 `BASE_URL` 和 `PERF_API_KEY`。冒烟通过后执行：
 
 ```bash
-./tests/benchmark/run-k6.sh stress
+./tests/benchmark/run-k6-stress.sh stress
 ```
 
-默认依次稳定压 **200、250、300、350、400 RPS**，每档 **60 秒**，再降到 **200 RPS** 并观察 **60 秒**恢复。相邻档以独立的短过渡段连接，不默认停压；过渡与恢复样本不混入各档的 P95/P99。配置项见 `./tests/benchmark/run-k6.sh stress --help`。只打本地回环，使用独立订单前缀和仓库外摘要；这是摸底，不是正式五轮基准。
+默认依次稳定压 **200、250、300、350、400 RPS**，每档 **60 秒**，再降到 **200 RPS** 并观察 **60 秒**恢复。相邻档以独立的短过渡段连接，不默认停压；过渡与恢复样本不混入各档的 P95/P99。配置项见 `./tests/benchmark/run-k6-stress.sh stress --help`。只打本地回环，使用独立订单前缀和仓库外摘要；这是摸底，不是正式五轮基准。
 
 逐档比较计划与实际 RPS、P95/P99、错误和 k6 调度丢弃。结合应用连接池使用量与空池等待时序：若调度丢弃，不能直接把未达到目标速率解释为服务端容量不足；若一直跑到上限仍未退化，只能说在本轮范围内未找到退化点。对可疑档位用更长的稳定窗口复跑，不用整场混合分位数定阈值。
 

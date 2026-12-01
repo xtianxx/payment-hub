@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 STRESS_JS = REPO / "tests" / "benchmark" / "k6" / "stress.js"
-RUN_SH = REPO / "tests" / "benchmark" / "run-k6.sh"
+RUN_SH = REPO / "tests" / "benchmark" / "run-k6-stress.sh"
 K6 = shutil.which("k6")
 
 
