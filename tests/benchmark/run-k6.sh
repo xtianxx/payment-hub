@@ -2,11 +2,12 @@
 set -euo pipefail
 
 usage() {
+  local entry=${1:-all}
   cat <<'EOF'
 用法：
   tests/benchmark/run-k6.sh correctness --migrate-image IMAGE [OPTIONS]
-  tests/benchmark/run-k6.sh recovery --migrate-image IMAGE --cache-dir DIR [OPTIONS]
-  tests/benchmark/run-k6.sh client-loss --migrate-image IMAGE --cache-dir DIR [OPTIONS]
+  tests/benchmark/run-k6.sh recovery --migrate-image IMAGE [OPTIONS]
+  tests/benchmark/run-k6.sh client-loss --migrate-image IMAGE [OPTIONS]
 
 correctness 显式注册场景（当前）：
   distinct_orders              50 RPS×30s（1500），通过后 200 RPS×30s（6000）。
@@ -36,6 +37,9 @@ client-loss 是客户端 HTTP 响应丢失验证（与渠道答复丢失不同�
 
 必须参数：
   --migrate-image IMAGE            与当前 migrations 匹配的本地迁移镜像
+EOF
+  if [[ "$entry" != "recovery" && "$entry" != "client-loss" ]]; then
+    cat <<'EOF'
 
 correctness 可选参数：
   --scenario <registered>          显式注册场景；当前 distinct_orders /
@@ -46,6 +50,9 @@ correctness 可选参数：
   --k6 PATH                        k6 可执行文件
   --go PATH                        go 可执行文件
   --psql PATH                      psql 可执行文件
+EOF
+  fi
+  cat <<'EOF'
 
 recovery/client-loss 可选参数：
   --cache-dir DIR                  仓库之外的 Go 构建/临时缓存目录
@@ -53,10 +60,16 @@ recovery/client-loss 可选参数：
   --rounds 1|2                     默认 2；1 只跑第一轮
   --docker/--k6/--go/--psql PATH   可执行文件路径
   --gomodcache DIR --gopath DIR    绝对 Go 缓存；默认取 go env
+EOF
+  if [[ "$entry" != "recovery" && "$entry" != "client-loss" ]]; then
+    cat <<'EOF'
 
 recovery/client-loss 的场景由子命令固定；公开 shell 入口拒绝 --scenario 及其
 argparse 前缀缩写（含 = 形式）。Python 直调 run_k6_recovery.py 仍保留
 --scenario（默认 reply_loss），仅供显式内部/直接调用。
+EOF
+  fi
+  cat <<'EOF'
 
 前置条件：
   - 本地 Docker/Compose、psql、匹配 go.mod 的 Go、k6 v2.4.0；
@@ -72,7 +85,8 @@ handle_public_help() {
       -h|--help)
         # 公开 shell 入口是文档约定的参数来源。不要把 --help 转发给仍公开
         # --scenario 的 Python 入口，否则帮助会展示该入口明确拒绝的选项。
-        usage
+        # 按入口裁剪 usage，recovery/client-loss 的帮助不出现 --scenario。
+        usage "$command"
         exit 0
         ;;
     esac

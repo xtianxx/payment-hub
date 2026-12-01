@@ -162,6 +162,28 @@ class ShellScenarioGuardTest(unittest.TestCase):
                     else:
                         self.assertNotIn("--scenario", argv)
 
+    def test_public_subcommand_help_hides_rejected_scenario(self) -> None:
+        script = run_k6_recovery.REPO / "tests" / "benchmark" / "run-k6.sh"
+        top = subprocess.run(
+            ["/bin/bash", str(script), "--help"],
+            cwd=str(run_k6_recovery.REPO),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+            check=False,
+        )
+        self.assertEqual(top.returncode, 0, top.stderr)
+        self.assertIn("--scenario", top.stdout)
+        for subcommand in ("recovery", "client-loss"):
+            with self.subTest(subcommand=subcommand):
+                proc = subprocess.run(
+                    ["/bin/bash", str(script), subcommand, "--help"],
+                    cwd=str(run_k6_recovery.REPO),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    timeout=10, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("--scenario", proc.stdout)
+                self.assertIn("--rounds 1|2", proc.stdout)
+
     def test_public_subcommands_reject_manual_scenario(self) -> None:
         script = run_k6_recovery.REPO / "tests" / "benchmark" / "run-k6.sh"
         base_args = ["--migrate-image", "local/migrate:test"]
