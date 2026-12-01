@@ -526,6 +526,12 @@ func k6ClientReplyLossRequireProxyShape(t *testing.T, audit clientReplyLossProxy
 		audit.SwallowedCount != 1 || len(audit.Exchanges) != 3 {
 		t.Fatalf("k6 client reply loss proxy audit shape mismatch: %+v", audit)
 	}
+	for i, want := range []int{1, 2, 3} {
+		if audit.Exchanges[i].Index != want {
+			t.Fatalf("k6 client reply loss proxy exchange %d index = %d, want %d",
+				i, audit.Exchanges[i].Index, want)
+		}
+	}
 }
 
 func k6ClientReplyLossRequireProxyTarget(t *testing.T, audit clientReplyLossProxyAudit, businessOrderNo string) {
