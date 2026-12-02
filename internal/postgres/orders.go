@@ -60,6 +60,10 @@ type Store struct {
 	db        DB
 	hooks     *Hooks
 	dbMetrics *metrics.DBMetrics
+	// notificationsEnabled is fixed when the application Store is assembled.
+	// It is read-only afterwards and is never consulted to backfill an
+	// already committed confirmation.
+	notificationsEnabled func(string) bool
 }
 
 // NewStore returns a Store without database transaction instrumentation. A nil

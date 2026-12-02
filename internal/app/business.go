@@ -9,9 +9,18 @@ import (
 	"payment-hub/internal/httpapi"
 	"payment-hub/internal/metrics"
 	"payment-hub/internal/mock"
+	"payment-hub/internal/notification"
 	"payment-hub/internal/payment"
 	"payment-hub/internal/postgres"
 )
+
+// notificationRunner is the app-private lifecycle port for the background
+// delivery loop. Run must return after ctx is canceled; the application only
+// starts it after every fallible startup step has completed and waits for it
+// before sealing the test observer or closing the shared pool.
+type notificationRunner interface {
+	Run(context.Context)
+}
 
 // businessPoolProvider is the private seam used by the production business
 // factory to reuse the single runtime pool. Only the production database
@@ -74,23 +83,57 @@ func validBusinessPort(port any) bool {
 // application work context so shutdown can drain them before sealing the
 // observer and closing the pool. When test mode is disabled, the nil TestMode
 // receiver returns nil hooks, which the store and channel normalize safely.
+// This disabled path never touches notification configuration and keeps the
+// existing runtime behavior unchanged.
 func productionNewBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, error) {
+	submitter, query, _, err := productionBusiness(ctx, db, testMode, notificationConfig{})
+	return submitter, query, err
+}
+
+// productionNewNotificationBusiness builds the same single-pool business graph
+// and additionally enables notification persistence and the background worker
+// for the validated per-client destinations. The worker is returned, not
+// started, so runWith can start it only after every fallible startup step has
+// completed. The store used by the payment ports and the notification
+// repository is the same object.
+func productionNewNotificationBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode, destinations notificationConfig) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, notificationRunner, error) {
+	if !destinations.Enabled() {
+		return nil, nil, nil, ErrStartup
+	}
+	return productionBusiness(ctx, db, testMode, destinations)
+}
+
+func productionBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode, destinations notificationConfig) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, notificationRunner, error) {
 	if ctx == nil || ctx.Err() != nil {
-		return nil, nil, ErrStartup
+		return nil, nil, nil, ErrStartup
 	}
 	pool, err := businessPool(db)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var dbMetrics *metrics.DBMetrics
 	if provider, ok := db.(databaseMetricsProvider); ok && provider != nil {
 		dbMetrics = provider.DatabaseMetrics()
 	}
 	store := postgres.NewStoreWithMetrics(pool, testMode.PostgresHooks(), dbMetrics)
+	if destinations.Enabled() {
+		store = store.WithNotificationsEnabled(destinations.EnabledForClient)
+		if store == nil {
+			return nil, nil, nil, ErrStartup
+		}
+	}
 	channel := mock.NewChannelWithMetrics(pool, testMode.MockHooks(), dbMetrics)
 	submitter := payment.NewSubmitter(store, store, store, channel, ctx)
 	query := payment.NewQueryService(store, store, channel, ctx)
-	return submitter, query, nil
+
+	var worker notificationRunner
+	if destinations.Enabled() {
+		worker = notification.NewWorker(store, destinations.Lookup)
+		if !validBusinessPort(worker) {
+			return nil, nil, nil, ErrStartup
+		}
+	}
+	return submitter, query, worker, nil
 }
 
 // gatedPaymentService is the app-private narrow port wrapper that admits every

@@ -95,6 +95,7 @@ MIGRATION_SQL_NAMES = (
     "00001_create_payment_orders.sql",
     "00002_create_mock_transactions.sql",
     "00003_create_result_handling_records.sql",
+    "00004_create_payment_notifications.sql",
 )
 IMAGE_KEY_FILES = (
     "deploy/Dockerfile.migrate",
@@ -102,6 +103,7 @@ IMAGE_KEY_FILES = (
     "migrations/00001_create_payment_orders.sql",
     "migrations/00002_create_mock_transactions.sql",
     "migrations/00003_create_result_handling_records.sql",
+    "migrations/00004_create_payment_notifications.sql",
 )
 PACKAGES = ("internal/postgres", "internal/mock", "tests/harness", "tests")
 GO_TEST_PACKAGE_TIMEOUT_SECONDS = 120
@@ -230,6 +232,7 @@ SOURCE_MANIFEST_EXPLICIT = (
     "migrations/00001_create_payment_orders.sql",
     "migrations/00002_create_mock_transactions.sql",
     "migrations/00003_create_result_handling_records.sql",
+    "migrations/00004_create_payment_notifications.sql",
 )
 SOURCE_MANIFEST_GLOBS = (
     "internal/**/*.go",
@@ -2065,7 +2068,7 @@ class Launcher:
         listing = [line.strip() for line in lines[:separator] if line.strip()]
         if listing != list(MIGRATION_SQL_NAMES):
             raise LauncherError(
-                "image", "sql-manifest", "migration image does not contain exactly three SQL files"
+                "image", "sql-manifest", "migration image does not contain the expected SQL manifest"
             )
         found: dict[str, str] = {}
         for line in lines[separator + 1 :]:

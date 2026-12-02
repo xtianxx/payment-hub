@@ -81,6 +81,12 @@ type runtimeDeps struct {
 	// application work context shared with the HTTP base context, so business
 	// work and request handlers observe the same lifecycle.
 	newBusiness func(context.Context, runtimeDatabase, *TestMode) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, error)
+	// newNotificationBusiness builds the same business ports plus the
+	// background notification worker when notification destinations are
+	// enabled. It is used instead of newBusiness only in that case, so old
+	// dependency literals and the disabled runtime keep their existing
+	// signature and behavior.
+	newNotificationBusiness func(context.Context, runtimeDatabase, *TestMode, notificationConfig) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, notificationRunner, error)
 	// businessRequired makes a missing or failing business factory a startup
 	// failure. Old test dependency literals leave it false to keep their
 	// explicit readyz-only scope.
@@ -136,8 +142,9 @@ func realRuntimeDeps() runtimeDeps {
 			}
 			return runtime, nil
 		},
-		newBusiness:      productionNewBusiness,
-		businessRequired: true,
+		newBusiness:             productionNewBusiness,
+		newNotificationBusiness: productionNewNotificationBusiness,
+		businessRequired:        true,
 	}
 }
 
@@ -240,14 +247,23 @@ func (db *pgxpoolRuntimeDatabase) CheckMigrations(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, version := range []int64{1, 2, 3} {
+	return validateMigrationState(latest)
+}
+
+// validateMigrationState requires exactly the known applied versions 1 through
+// 4 and rejects any unknown version. Version 0 is the goose bookkeeping row and
+// is filtered before this check. Notification migration 00004 is part of the
+// required baseline; accepting only 1-3 would let the application start
+// without the notification table.
+func validateMigrationState(latest map[int64]bool) error {
+	for _, version := range []int64{1, 2, 3, 4} {
 		applied, ok := latest[version]
 		if !ok || !applied {
 			return errMigrationState
 		}
 	}
 	for version := range latest {
-		if version < 1 || version > 3 {
+		if version < 1 || version > 4 {
 			return errMigrationState
 		}
 	}
