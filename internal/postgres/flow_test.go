@@ -1471,6 +1471,11 @@ func committedTestCleanup(t *testing.T, pool *pgxpool.Pool, clientID string) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), committedTestCleanupBudget)
 		defer cancel()
+		if _, err := pool.Exec(ctx, `DELETE FROM payment_notifications
+			WHERE payment_order_id IN (SELECT id FROM payment_orders WHERE client_id = $1)`, clientID); err != nil {
+			t.Errorf("committed test notification cleanup failed (SQLSTATE %s)", committedTestSQLState(err))
+			return
+		}
 		if _, err := pool.Exec(ctx, `DELETE FROM result_handling_records
 			WHERE payment_order_id IN (SELECT id FROM payment_orders WHERE client_id = $1)`, clientID); err != nil {
 			t.Errorf("committed test record cleanup failed (SQLSTATE %s)", committedTestSQLState(err))

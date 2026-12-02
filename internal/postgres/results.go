@@ -73,6 +73,11 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 	}
 	observation.ObservedAt = observation.ObservedAt.UTC().Truncate(time.Microsecond)
 
+	// The enablement predicate is fixed at assembly. It is evaluated for this
+	// request's client only; an already committed confirmation is never
+	// revisited through it.
+	notificationsEnabled := s.notificationsEnabledFor(observation.ClientID)
+
 	if ctx.Err() != nil {
 		return payment.SaveObservationResult{}, payment.ErrUnavailable
 	}
@@ -155,6 +160,7 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		return payment.SaveObservationResult{}, payment.ErrUnavailable
 	}
 
+	notificationID := ""
 	if record.Decision == payment.DecisionAcceptConfirmation {
 		if originalConfirmation != nil {
 			// A locked original confirmation is never rewritten by this path.
@@ -162,6 +168,18 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		}
 		if err := updateOrderConfirmation(opCtx, tx, order, updated); err != nil {
 			return payment.SaveObservationResult{}, err
+		}
+		if notificationsEnabled {
+			// The notification ID is fixed before the commit so an unknown
+			// commit can only reuse or reject this exact outbox row.
+			notificationID = payment.NewUUIDv4()
+			if err := insertNotificationOutbox(opCtx, tx, notificationID, updated, confirmedAt); err != nil {
+				rollbackErr := transaction.Rollback(opCtx, tx)
+				if rollbackErr != nil {
+					return payment.SaveObservationResult{}, payment.ErrIndeterminate
+				}
+				return payment.SaveObservationResult{}, classifySaveError(err)
+			}
 		}
 	}
 
@@ -208,6 +226,14 @@ func (s *Store) SaveObservation(ctx context.Context, observation payment.Observa
 		_ = transaction.Rollback(opCtx, tx)
 		result, readErr := s.readBackCommittedObservation(opCtx, observation)
 		if readErr == nil {
+			if notificationID != "" {
+				// The result and its outbox row share this commit. Require the
+				// predetermined outbox identity before claiming success; a
+				// missing or different row is never replaced.
+				if verifyErr := s.verifyCommittedNotification(opCtx, notificationID, observation, result); verifyErr != nil {
+					return payment.SaveObservationResult{}, payment.ErrIndeterminate
+				}
+			}
 			return result, nil
 		}
 		if errors.Is(readErr, payment.ErrObservationConflict) {

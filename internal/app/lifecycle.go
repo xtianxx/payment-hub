@@ -69,6 +69,13 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	if err != nil {
 		return ErrRuntimeConfig
 	}
+	notificationSettings, err := LoadNotificationConfig(lookup, appConfig.APIKey)
+	if err != nil {
+		return fmt.Errorf("%w: %s is invalid", ErrRuntimeConfig, notificationDestinationsEnvName)
+	}
+	if notificationSettings.Enabled() && deps.newNotificationBusiness == nil {
+		return fmt.Errorf("%w: %s requires notification business wiring", ErrRuntimeConfig, notificationDestinationsEnvName)
+	}
 	authConfig := httpapi.AuthConfig{ClientID: appConfig.ClientID, APIKey: appConfig.APIKey}
 	databaseURL, ok := lookup(databaseURLEnvName)
 	if !ok || databaseURL == "" {
@@ -161,7 +168,7 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 		}
 	}
 
-	if deps.businessRequired && deps.newBusiness == nil {
+	if !notificationSettings.Enabled() && deps.businessRequired && deps.newBusiness == nil {
 		logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), ErrStartup)
 		return ErrStartup
 	}
@@ -241,10 +248,37 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	gate := newReadyGate()
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
+	// The delivery loop gets its own cancellation so stopping notification
+	// work never cancels payments that are still draining through the ready
+	// gate. It is derived from the Run lifecycle context, not Background, so a
+	// caller cancellation between the last startup check and worker start is
+	// already visible to the worker. The separate cancel still lets the runtime
+	// stop delivery before sealing the observer or closing the shared pool.
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	defer cancelWorker()
 
 	var submit httpapi.PaymentSubmitter
 	var query httpapi.PaymentQuerier
-	if deps.newBusiness != nil {
+	var notificationWorker notificationRunner
+	if notificationSettings.Enabled() {
+		rawSubmit, rawQuery, rawWorker, factoryErr := deps.newNotificationBusiness(workCtx, db, testMode, notificationSettings)
+		if factoryErr != nil {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), factoryErr)
+			return ErrStartup
+		}
+		if !validBusinessPort(rawSubmit) || !validBusinessPort(rawQuery) || !validBusinessPort(rawWorker) {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), ErrStartup)
+			return ErrStartup
+		}
+		gated, gatedErr := newGatedPaymentService(gate, rawSubmit, rawQuery)
+		if gatedErr != nil {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), gatedErr)
+			return ErrStartup
+		}
+		notificationWorker = rawWorker
+		submit = gated
+		query = gated
+	} else if deps.newBusiness != nil {
 		rawSubmit, rawQuery, factoryErr := deps.newBusiness(workCtx, db, testMode)
 		if factoryErr != nil {
 			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), factoryErr)
@@ -332,6 +366,13 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	}
 	startupComplete = true
 
+	// Every fallible startup step has completed. Start the background delivery
+	// loop now; it must never be started earlier, and its completion is
+	// observed by the bounded shutdown path below. The helper re-checks the
+	// Run lifecycle context at this boundary because it can be canceled after
+	// the last startup check and before this point.
+	workerDone := startNotificationWorker(workerCtx, notificationWorker)
+
 	serveDone := make(chan struct{})
 	var serveErr error
 	go func() {
@@ -366,7 +407,7 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 		}
 	}
 
-	shutdownErr := shutdownRuntime(runtimeServer, metricsServer, gate, testMode, db, listener, metricsListener, cancelWork, serveDone, metricsServeDone, limits)
+	shutdownErr := shutdownRuntime(runtimeServer, metricsServer, gate, testMode, db, listener, metricsListener, cancelWork, cancelWorker, serveDone, metricsServeDone, workerDone, limits)
 
 	// Read Serve results only after their completion channels close, then
 	// record an underlying failure even when shutdown itself also failed, so
@@ -398,6 +439,27 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 		return runtimeErr
 	}
 	return nil
+}
+
+// startNotificationWorker starts the delivery loop only when its lifecycle
+// context is still live, and returns nil when no worker was started. The
+// context must be derived from the Run lifecycle context by the caller. A
+// cancellation that races this check therefore reaches the worker through that
+// derived context; the inner check also avoids entering Run in the goroutine
+// after an already-visible cancellation.
+func startNotificationWorker(ctx context.Context, worker notificationRunner) <-chan struct{} {
+	if worker == nil || ctx == nil || ctx.Err() != nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if ctx.Err() != nil {
+			return
+		}
+		worker.Run(ctx)
+	}()
+	return done
 }
 
 // stoppedServerFailure returns the unexpected Serve error of a finished
@@ -444,11 +506,25 @@ func validRuntimeHTTPAddr(address string) bool {
 	return err == nil
 }
 
-func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *readyGate, testMode *TestMode, db runtimeDatabase, listener net.Listener, metricsListener net.Listener, cancelWork context.CancelFunc, serveDone <-chan struct{}, metricsServeDone <-chan struct{}, limits runtimeLimits) error {
+func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *readyGate, testMode *TestMode, db runtimeDatabase, listener net.Listener, metricsListener net.Listener, cancelWork context.CancelFunc, cancelWorker context.CancelFunc, serveDone <-chan struct{}, metricsServeDone <-chan struct{}, workerDone <-chan struct{}, limits runtimeLimits) error {
 	gate.close()
+	if cancelWorker != nil {
+		cancelWorker()
+	}
 	exitDeadline := time.Now().Add(limits.shutdown)
 	exitCtx, cancelExit := context.WithDeadline(context.Background(), exitDeadline)
 	defer cancelExit()
+
+	// The worker stop is attempted on every return path. The normal path also
+	// checks the result explicitly before sealing the observer or closing the
+	// pool; this deferred attempt keeps the bounded wait on early shutdown
+	// failures without ever closing resources underneath a running worker.
+	waitWorker := func() bool {
+		return workerDone == nil || waitServeDone(workerDone, exitCtx)
+	}
+	defer func() {
+		_ = waitWorker()
+	}()
 
 	shutdownCtx, cancelShutdown := context.WithDeadline(context.Background(), exitDeadline.Add(-limits.closeReserve))
 	metricsGrace := limits.shutdown / 4
@@ -499,6 +575,12 @@ func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *re
 	// cancel the shared work context before sealing the observer and closing the
 	// database; this must not happen before the normal gate drain.
 	cancelWork()
+	// The worker was canceled when shutdown began. Do not seal the observer or
+	// close the pool until the background loop has stopped, or it could still
+	// use the shared database after cleanup.
+	if !waitWorker() {
+		return ErrShutdown
+	}
 	testModeFailed := false
 	if testMode != nil {
 		if _, err := testMode.Seal(exitCtx); err != nil {
