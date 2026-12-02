@@ -496,7 +496,7 @@ T024–T041据对应证据完成并更新quickstart；T023当前测试通过，�
 
 本节后已完成最终本地运行，见`artifacts/phase6/final-validation/run-20261112T033948Z-67d8d604/acceptance.json`：768项Python、56/26必需绑定、三真实演示、取消、七类安全导出及新候选配对镜像通过。有效扫描为用户另批的一次诊断运行，可达0/未可达3；首次扫描失败保留且根因未确定。历史pair与新pair只读比较表明文件系统层、入口、用户及平台相同，不是旧发布版本/schema升级兼容证明。此兼容基线待确认，外部发布未验证；不将本地门禁通过扩写为完整交付承诺。
 
-下文各批次数字是历史快照。当前必需绑定为default56（54根、2个焦点子项）及DB26/四包，新增`TestReleaseGates`与`TestHTTPDemo`；新增绑定不等于已经执行。T070–T075历史本机接受见`artifacts/phase6/local-image-acceptance.json`，不能用其605项Python或旧镜像清单替代后续交付代码的复验。
+下文各批次数字是历史快照。本阶段的必需绑定为默认检查 56 项（54 个根测试、2 个焦点子项）和数据库检查 26 项（四个包），包括当时新增的 `TestReleaseGates` 与 `TestHTTPDemo`。T070–T075 历史本机验收见 `artifacts/phase6/local-image-acceptance.json`；其中 605 项 Python 测试及旧镜像清单不能替代后续交付的复验。
 
 已实现的本地入口如下；`GO`必须指向已准备的Go1.27.4绝对路径，`CACHE`为仓库外缓存，`OUT`每次使用全新绝对目录。不要把占位变量原样当作可执行环境。
 
@@ -508,7 +508,7 @@ python3 -B scripts/build-images.py --go "$GO" --cache-dir "$CACHE" --artifact-ro
 
 builder各构建一次配对镜像并验收原产物，不认证、上传或部署。默认不拉基础镜像或准备宿主模块；只有显式`--prepare-inputs`才进行这两项固定输入准备。Dockerfile本身仍可下载固定checksum模块，不称完全离线。成功摘要仅位于`OUT/upload/build-summary.json`和`images-summary.json`，构建记录为`OUT/build-record.json`，验收报告为`OUT/validation/<run_id>/images.json`。已有镜像单独验收使用`check.sh --scope image`，并显式提供两个镜像引用和匹配当前源码的`PAYMENT_HUB_IMAGE_BUILD_RECORD`；不得重贴旧标签绕过清单。
 
-原120秒integration包、570秒批次及业务期限不变；镜像测试180秒，到期即失败，另批最多15秒只收割进程。新增镜像CI的30分钟只是job外层上限；本地配置检查不代表Actions已执行。setup的`CI gate`仍仅汇总原三个执行job，新镜像job是独立check context，未自动配置远端required checks。
+原120秒integration包、570秒批次及业务期限不变；镜像测试180秒，到期即失败，另批最多15秒只收割进程。新增镜像CI的30分钟只是job外层上限；本地配置检查不代表Actions已执行。本阶段的 `CI gate` 当时只汇总三个执行作业，配对镜像验收是独立检查，未自动配置远端必需检查。现行门禁见下节。
 
 **失败诊断与兼容性边界**：`TestApplicationLifecycleIntegration`包含真实二进制缺迁移、启动timeout/cancel/listen失败的停止及脱敏诊断断言，历史fresh PG证据已存在，当前树仍需复验。镜像迁移命令失败后的停止/清理目前有受控runner回归，不冒称已做真实镜像故障实验。遇迁移或启动失败应停止，保存固定分类并收割本次进程，再单独核对本轮资源归属；不清演示卷、不自动重付。当前镜像核对schema版本1/2/3/4及源码身份，只能证明当前配对适配；没有旧版本镜像兼容实验，不能宣称旧镜像可直接使用新schema。旧构建记录与当前源码失配应拒绝，而不是放宽检查。
 
@@ -522,6 +522,8 @@ builder各构建一次配对镜像并验收原产物，不认证、上传或部�
 | `ci.yml` | Format、Vet、Build、Unit、Integration、配对镜像验收、漏洞扫描及CI Gate；main产出候选 | 目标分支为main的PR创建/更新；push main | `contents: read`；仅本仓库push/main上传release候选，无GHCR登录或上传 |
 | `nightly.yml` | 每日漏洞扫描；其他长期实验另行定义 | 每日02:17 UTC（北京时间10:17） | `contents: read`；无候选产出、包凭据或发布 |
 | `release.yml` | 共用可信CI候选，正常发布或仅初始化缺失迁移包；两种写入job互斥 | 仅main人工触发；勾选对应包前提并输入操作专用确认词，初始化确认词明确提示首次可能公开 | 解析只读；正常upload和初始化job才有`packages: write`，audit Secret仅显式进入各自执行步骤；不重建镜像、不自动部署 |
+
+**现行 CI 门禁**：`CI gate` 汇总格式、Vet、构建、单元测试、集成测试、配对镜像验收和漏洞扫描 7 个作业，全部成功才通过。数据库门禁覆盖四个包、36 项必跑检查，其中 10 项为支付结果通知检查。实际清单以 `python3 -B scripts/check-ci-contract.py --summary db` 输出为准。
 
 迁移包初始化的固定目标、真实可见性记录、失败副作用及后续正常发布边界见
 [初始化说明](migrate-initialization.md)。旧`bootstrap_packages`工作流输入已移除，
@@ -561,7 +563,7 @@ upload在真正发布入口前再次核验同一run/attempt；release不重新�
 
 ### CI与代码防漂移（2026-11-10，历史记录）
 
-当前默认必需清单保留38个根，并显式绑定R1焦点子测试`TestPaymentRequestBoundary/POST_rejection_priority`，合计39项；根pass但该子组缺失、skip、fail、错包或重复都不能绿。DB仍为四包、11项。工作流摘要直接由`check-ci-contract.py --summary default|db`读取常量生成，不手抄名单；默认摘要的包数是必需绑定包数，不是整套测试包数。
+当时默认必需清单保留38个根，并显式绑定R1焦点子测试`TestPaymentRequestBoundary/POST_rejection_priority`，合计39项；根pass但该子组缺失、skip、fail、错包或重复都不能绿。该批次的数据库门禁为四个包、11项。工作流摘要直接由`check-ci-contract.py --summary default|db`读取常量生成，不手抄名单；默认摘要的包数是必需绑定包数，不是整套测试包数。
 
 模块缓存准备之后、默认检查之前，CI运行stdlib-only的`check-ci-contract.py --go ABS_GO`：比较普通与integration两次`go list`元数据，拒绝新增integration包/文件没有进入启动器选择；核对必需绑定、递归测试/Python/迁移清单及本项目工作流合同。不安装PyYAML、不下载模块、不运行PG；关键合同测试不依赖旧PyYAML额外测试是否可用。该解析器只接受本项目受支持的字面工作流形态，新增YAML形态须连同合同和变异测试一起更新，不是通用YAML验证器。
 
