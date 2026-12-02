@@ -3764,7 +3764,7 @@ class ManifestContractTests(unittest.TestCase):
 class BindingContractTests(unittest.TestCase):
     def test_real_binding_inventory_passes(self):
         self.assertEqual(MOD.check_binding_inventory(), [])
-        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 26)
+        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 36)
         self.assertEqual(
             tuple(CI_MOD.DB_REQUIRED_TEST_KEYS),
             tuple(DB_MOD.REQUIRED_TEST_PACKAGES),
@@ -3773,9 +3773,28 @@ class BindingContractTests(unittest.TestCase):
         self.assertEqual(
             CI_MOD.DB_REQUIRED_TEST_KEYS[24], "TestCrossEntrySecurity"
         )
+        self.assertEqual(
+            CI_MOD.DB_REQUIRED_TEST_KEYS[25], "TestHTTPDemo"
+        )
+        self.assertEqual(
+            tuple(CI_MOD.DB_REQUIRED_TEST_KEYS[26:]),
+            (
+                "TestNotificationOutboxIntegration",
+                "TestNotificationAttemptRegistrationIntegration",
+                "TestNotificationAttemptFinishIntegration",
+                "TestNotificationInspectIntegration",
+                "TestNotificationReceiverContractIntegration",
+                "TestPaymentNotificationResult",
+                "TestPaymentNotificationRecovery",
+                "TestPaymentNotificationIsolation",
+                "TestNotificationRegisteredCrashIntegration",
+                "TestNotificationCrossOrderDeliveryIntegration",
+            ),
+        )
         self.assertIn("TestCrossEntrySecurity", CI_MOD.DB_REQUIRED_TEST_KEYS)
         self.assertEqual(
-            CI_MOD.DB_REQUIRED_TEST_KEYS[-1], "TestHTTPDemo"
+            CI_MOD.DB_REQUIRED_TEST_KEYS[-1],
+            "TestNotificationCrossOrderDeliveryIntegration",
         )
         self.assertEqual(
             DB_MOD.REQUIRED_TEST_PACKAGES["TestHTTPDemo"],
@@ -3785,6 +3804,40 @@ class BindingContractTests(unittest.TestCase):
             DB_MOD.REQUIRED_TEST_PACKAGES["TestCrossEntrySecurity"],
             "payment-hub/tests",
         )
+        for name, package in (
+            ("TestNotificationOutboxIntegration", "payment-hub/internal/postgres"),
+            (
+                "TestNotificationAttemptRegistrationIntegration",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestNotificationAttemptFinishIntegration",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestNotificationInspectIntegration",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestNotificationReceiverContractIntegration",
+                "payment-hub/tests/harness",
+            ),
+            ("TestPaymentNotificationResult", "payment-hub/tests"),
+            ("TestPaymentNotificationRecovery", "payment-hub/tests"),
+            ("TestPaymentNotificationIsolation", "payment-hub/tests"),
+            (
+                "TestNotificationRegisteredCrashIntegration",
+                "payment-hub/tests/harness",
+            ),
+            (
+                "TestNotificationCrossOrderDeliveryIntegration",
+                "payment-hub/tests/harness",
+            ),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    DB_MOD.REQUIRED_TEST_PACKAGES[name], package
+                )
 
     def test_missing_package_is_rejected(self):
         packages = tuple(
@@ -3819,6 +3872,16 @@ class BindingContractTests(unittest.TestCase):
             "TestUS3ReportSafety",
             "TestCrossEntrySecurity",
             "TestHTTPDemo",
+            "TestNotificationOutboxIntegration",
+            "TestNotificationAttemptRegistrationIntegration",
+            "TestNotificationAttemptFinishIntegration",
+            "TestNotificationInspectIntegration",
+            "TestNotificationReceiverContractIntegration",
+            "TestPaymentNotificationResult",
+            "TestPaymentNotificationRecovery",
+            "TestPaymentNotificationIsolation",
+            "TestNotificationRegisteredCrashIntegration",
+            "TestNotificationCrossOrderDeliveryIntegration",
         ):
             with self.subTest(target=target):
                 keys = tuple(
@@ -4050,7 +4113,7 @@ class SummaryContractTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, output)
                 self.assertIn(bindings[name], output)
-        self.assertEqual(len(keys), 26)
+        self.assertEqual(len(keys), 36)
         ordered = [
             line[len("- ") :]
             for line in output.splitlines()
@@ -4079,6 +4142,16 @@ class SummaryContractTests(unittest.TestCase):
             "TestUS3ReportSafety",
             "TestCrossEntrySecurity",
             "TestHTTPDemo",
+            "TestNotificationOutboxIntegration",
+            "TestNotificationAttemptRegistrationIntegration",
+            "TestNotificationAttemptFinishIntegration",
+            "TestNotificationInspectIntegration",
+            "TestNotificationReceiverContractIntegration",
+            "TestPaymentNotificationResult",
+            "TestPaymentNotificationRecovery",
+            "TestPaymentNotificationIsolation",
+            "TestNotificationRegisteredCrashIntegration",
+            "TestNotificationCrossOrderDeliveryIntegration",
         ):
             with self.subTest(us2=name):
                 self.assertIn(name, output)

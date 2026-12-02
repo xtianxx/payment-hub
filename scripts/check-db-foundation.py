@@ -186,6 +186,27 @@ REQUIRED_TEST_PACKAGES[
 REQUIRED_TEST_PACKAGES[
     "TestHTTPDemo"
 ] = f"{EXPECTED_MODULE}/tests"
+for _name in (
+    "TestNotificationOutboxIntegration",
+    "TestNotificationAttemptRegistrationIntegration",
+    "TestNotificationAttemptFinishIntegration",
+    "TestNotificationInspectIntegration",
+):
+    REQUIRED_TEST_PACKAGES[_name] = f"{EXPECTED_MODULE}/internal/postgres"
+REQUIRED_TEST_PACKAGES[
+    "TestNotificationReceiverContractIntegration"
+] = f"{EXPECTED_MODULE}/tests/harness"
+for _name in (
+    "TestPaymentNotificationResult",
+    "TestPaymentNotificationRecovery",
+    "TestPaymentNotificationIsolation",
+):
+    REQUIRED_TEST_PACKAGES[_name] = f"{EXPECTED_MODULE}/tests"
+for _name in (
+    "TestNotificationRegisteredCrashIntegration",
+    "TestNotificationCrossOrderDeliveryIntegration",
+):
+    REQUIRED_TEST_PACKAGES[_name] = f"{EXPECTED_MODULE}/tests/harness"
 EXPECTED_PACKAGE_PATHS = tuple(
     f"{EXPECTED_MODULE}/{name}" for name in PACKAGES
 )
