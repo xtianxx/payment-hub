@@ -1,0 +1,101 @@
+openapi: 3.1.0
+
+info:
+  title: Payment Hub 支付结果通知
+  version: 0.1.0
+  summary: 本地 Mock 支付结果通知契约
+  description: |
+    Payment Hub 主动向接入方预配置的本地回环地址发送通知。
+    本文件不描述 Hub 的入站接口，也不指定接收端的固定路径。
+
+    本文件是 [通知 HTTP 契约](./notification-http.md) 的机器可读摘要。
+    通知请求禁止任何重复字段；确认响应禁止重复 notification_id，其他字段不参与确认判断。
+    这些解析规则，以及原始字节验签、订单关联、确认 ID 回显、超时、重试和去重，
+    仍须按 Markdown 契约验证，不由 Schema 保证。
+
+x-authoritative-source: ./notification-http.md
+
+webhooks:
+  paymentResult:
+    post:
+      operationId: receivePaymentResult
+      summary: 接收一条已确认的支付结果通知
+      description: |
+        请求由 Hub 发起，目标是支付订单所属接入方预配置的本地 Mock 接收地址。
+        同一通知的重发沿用原通知 ID 和业务内容。
+      parameters:
+        - name: Payment-Hub-Signature
+          in: header
+          required: true
+          description: |
+            使用该接入方独立的通知密钥，对本次实际发送的原始 JSON UTF-8 字节计算 HMAC-SHA256。
+            此处只校验签名头格式，不验证签名是否真实有效。
+          schema:
+            type: string
+            minLength: 67
+            maxLength: 67
+            pattern: '^v1=[0-9a-f]{64}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentResultNotification'
+            example:
+              notification_id: demo-notice-001
+              payment_id: 8b3e19bd-909a-467d-94c7-bf713984f03c
+              business_order_no: demo-order-001
+              result: SUCCEEDED
+      responses:
+        '200':
+          description: |
+            通知已可靠接收，或已接收过的有效重发。Hub 必须在本次尝试截止前完整收到响应，
+            响应必须有有效的 Content-Type 且媒体类型为 application/json，正文中的通知 ID
+            必须与本次请求一致。缺少 Content-Type 或媒体类型错误时，即使 JSON 和 ID 正确，也不算确认。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationAcknowledgement'
+              example:
+                notification_id: demo-notice-001
+        default:
+          description: 未获有效确认；不规定统一错误正文，也不代表支付失败。
+
+components:
+  schemas:
+    NotificationId:
+      type: string
+      minLength: 1
+      description: Hub 生成的不透明通知标识；同一通知的重发沿用原值。
+    PaymentResultNotification:
+      type: object
+      additionalProperties: false
+      required: [notification_id, payment_id, business_order_no, result]
+      properties:
+        notification_id:
+          $ref: '#/components/schemas/NotificationId'
+        payment_id:
+          type: string
+          format: uuid
+          minLength: 36
+          maxLength: 36
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+          description: 与查单一致的小写、带连字符的 UUIDv4。
+        business_order_no:
+          type: string
+          minLength: 1
+          maxLength: 64
+          not:
+            pattern: '[^A-Za-z0-9_-]'
+          description: 接入方原始业务单号，保留大小写。
+        result:
+          type: string
+          enum: [SUCCEEDED, FAILED]
+          description: 已可靠保存且查单可读的确定支付结果。
+    NotificationAcknowledgement:
+      type: object
+      description: Mock 只返回通知 ID；notification_id 必须恰好出现一次，其他字段不参与确认判断。
+      required: [notification_id]
+      properties:
+        notification_id:
+          $ref: '#/components/schemas/NotificationId'
