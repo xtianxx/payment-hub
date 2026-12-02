@@ -9,7 +9,8 @@ info:
     本文件不描述 Hub 的入站接口，也不指定接收端的固定路径。
 
     本文件是 [通知 HTTP 契约](./notification-http.md) 的机器可读摘要。
-    通知请求禁止任何重复字段；确认响应禁止重复 notification_id，其他字段不参与确认判断。
+    通知请求禁止任何重复字段，正文最多 4096 字节；确认响应禁止重复 notification_id，正文最多 65536 字节。
+    响应正文未超限时，其他字段不参与确认判断。两项上限均包含 JSON 空白，不是字符串字段长度。
     这些解析规则，以及原始字节验签、订单关联、确认 ID 回显、超时、重试和去重，
     仍须按 Markdown 契约验证，不由 Schema 保证。
 
@@ -37,6 +38,7 @@ webhooks:
             pattern: '^v1=[0-9a-f]{64}$'
       requestBody:
         required: true
+        description: 完整请求正文最多 4 KiB，超限不确认、不占用通知 ID、不产生效果。
         content:
           application/json:
             schema:
@@ -51,7 +53,8 @@ webhooks:
           description: |
             通知已可靠接收，或已接收过的有效重发。Hub 必须在本次尝试截止前完整收到响应，
             响应必须有有效的 Content-Type 且媒体类型为 application/json，正文中的通知 ID
-            必须与本次请求一致。缺少 Content-Type 或媒体类型错误时，即使 JSON 和 ID 正确，也不算确认。
+            必须与本次请求一致。确认正文最多 64 KiB；超限、缺少 Content-Type 或媒体类型错误时，
+            即使 JSON 和 ID 正确，也不算确认。
           content:
             application/json:
               schema:
@@ -94,7 +97,7 @@ components:
           description: 已可靠保存且查单可读的确定支付结果。
     NotificationAcknowledgement:
       type: object
-      description: Mock 只返回通知 ID；notification_id 必须恰好出现一次，其他字段不参与确认判断。
+      description: Mock 只返回通知 ID；notification_id 必须恰好出现一次，在正文大小上限内其他字段不参与确认判断。
       required: [notification_id]
       properties:
         notification_id:

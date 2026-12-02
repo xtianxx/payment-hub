@@ -4,7 +4,7 @@
 
 **Input**: `specs/003-payment-result-notification/spec.md`
 
-**Status**: Phase 0/1 设计产物已齐，首版 HTTP 契约已获负责人确认。自定义需求清单保留审阅标记，尚未启动 `tasks`。未实现、未运行功能验收。
+**Status**: Phase 0/1 设计产物已齐，首版 HTTP 契约和需求质量清单已获负责人确认。[任务清单](tasks.md)已生成，实施和功能验收进度以任务及实际验证记录为准。
 
 ## Summary
 
@@ -14,8 +14,8 @@
 
 - **现有基线**：Go 1.27.4、PostgreSQL、Mock 支付渠道；不改变现有支付与查单契约。
 - **投递与恢复**：复用现有 PostgreSQL 确认事务；不在事务内执行网络投递。先可靠登记尝试再发，总计最多 3 次；单次截止 3 秒，两次重试间隔至少 5 秒、30 秒。以可靠保存的有效确认为准，迟到响应不改状态。
-- **协议**：已确认签名、地址、正文语义和确认条件，以及 `POST`、`application/json` 和 JSON 字段名；请求不允许重复字段，确认响应不允许重复 `notification_id`，其他响应字段不参与确认判断。详见 [HTTP 契约](contracts/notification-http.md)和 [OpenAPI 摘要](contracts/openapi.yaml)，不生成代码。
-- **验证**：使用隔离 PostgreSQL、本地 Mock 接收端和受控故障停点，分别观测登记、实发和接收处理效果。复用既有验证入口；通知用例尚未接入，具体测试符号和夹具在 `tasks` 拆分。
+- **协议**：已确认签名、地址、正文语义和确认条件，以及 `POST`、`application/json` 和 JSON 字段名；请求不允许重复字段，正文最多 4 KiB；确认响应不允许重复 `notification_id`，正文最多 64 KiB。在响应大小上限内，其他响应字段不参与确认判断。详见 [HTTP 契约](contracts/notification-http.md)和 [OpenAPI 摘要](contracts/openapi.yaml)，不生成代码。
+- **验证**：使用隔离 PostgreSQL、本地 Mock 接收端和受控故障停点，分别观测登记、实发、接收处理效果和持久确认。复用既有验证入口，具体用例见 [验收指南](quickstart.md)。
 - **非目标**：新增消息中间件、生产性能承诺、历史补发或手动补发。
 
 ## Constitution Check
@@ -34,13 +34,15 @@ Phase 1 复核未发现设计与宪章冲突；这是设计复核，不是实现
 - [research.md](research.md)：Phase 0 已确认取舍与备选方案。
 - [data-model.md](data-model.md)：持久事实与状态转换。
 - [HTTP 契约](contracts/notification-http.md)与 [OpenAPI](contracts/openapi.yaml)：投递、验签与确认。
-- [quickstart.md](quickstart.md)：验收场景、通过依据和现有验证入口。未生成 `tasks.md`。
+- [quickstart.md](quickstart.md)：验收场景、通过依据和验证入口。
+- [tasks.md](tasks.md)：实施任务、依赖顺序与验收进度。
 
 ### Source Code (repository root)
 
 - `internal/postgres/` 与 `migrations/`：衔接 [001 确认事务](../001-mock-payment/data-model.md#确认结果与依据的保存边界)，保存待发通知与尝试状态。
+- `internal/notification/`：回环 HTTP 投递、签名和确认契约，及依赖窄存储接口的后台循环。
 - `internal/app/`：装配通知配置及后台循环生命周期；不增加 Hub 入站确认路由。
-- `tests/` 与 `tests/harness/`：隔离 Mock 接收端、过程停点及真实 PostgreSQL 验收；已有入口的接线与新增文件名留到 `tasks`。
+- `tests/` 与 `tests/harness/`：隔离 Mock 接收端、过程停点及真实 PostgreSQL 验收；执行入口和证据位置见 [验收指南](quickstart.md)。
 
 **Structure Decision**：复用现有应用、存储与测试入口；不另拆进程或部署单元。
 
