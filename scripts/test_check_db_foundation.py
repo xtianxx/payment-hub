@@ -71,6 +71,20 @@ TEST_US3_LIFECYCLE = "TestUS3Lifecycle"
 TEST_US3_REPORT_SAFETY = "TestUS3ReportSafety"
 CROSS_ENTRY_SECURITY = "TestCrossEntrySecurity"
 HTTP_DEMO = "TestHTTPDemo"
+NOTIFICATION_OUTBOX = "TestNotificationOutboxIntegration"
+NOTIFICATION_ATTEMPT_REGISTRATION = (
+    "TestNotificationAttemptRegistrationIntegration"
+)
+NOTIFICATION_ATTEMPT_FINISH = "TestNotificationAttemptFinishIntegration"
+NOTIFICATION_INSPECT = "TestNotificationInspectIntegration"
+NOTIFICATION_RECEIVER_CONTRACT = (
+    "TestNotificationReceiverContractIntegration"
+)
+PAYMENT_NOTIFICATION_RESULT = "TestPaymentNotificationResult"
+PAYMENT_NOTIFICATION_RECOVERY = "TestPaymentNotificationRecovery"
+PAYMENT_NOTIFICATION_ISOLATION = "TestPaymentNotificationIsolation"
+NOTIFICATION_REGISTERED_CRASH = "TestNotificationRegisteredCrashIntegration"
+NOTIFICATION_CROSS_ORDER = "TestNotificationCrossOrderDeliveryIntegration"
 HARNESS_PACKAGE = "payment-hub/tests/harness"
 TESTS_PACKAGE = "payment-hub/tests"
 POSTGRES_PACKAGE = "payment-hub/internal/postgres"
@@ -103,6 +117,31 @@ REQUIRED_TEST_PACKAGE = {
     TEST_US3_REPORT_SAFETY: TESTS_PACKAGE,
     CROSS_ENTRY_SECURITY: TESTS_PACKAGE,
     HTTP_DEMO: TESTS_PACKAGE,
+    NOTIFICATION_OUTBOX: POSTGRES_PACKAGE,
+    NOTIFICATION_ATTEMPT_REGISTRATION: POSTGRES_PACKAGE,
+    NOTIFICATION_ATTEMPT_FINISH: POSTGRES_PACKAGE,
+    NOTIFICATION_INSPECT: POSTGRES_PACKAGE,
+    NOTIFICATION_RECEIVER_CONTRACT: HARNESS_PACKAGE,
+    PAYMENT_NOTIFICATION_RESULT: TESTS_PACKAGE,
+    PAYMENT_NOTIFICATION_RECOVERY: TESTS_PACKAGE,
+    PAYMENT_NOTIFICATION_ISOLATION: TESTS_PACKAGE,
+    NOTIFICATION_REGISTERED_CRASH: HARNESS_PACKAGE,
+    NOTIFICATION_CROSS_ORDER: HARNESS_PACKAGE,
+}
+NOTIFICATION_REQUIRED_TEST_PACKAGE = {
+    name: REQUIRED_TEST_PACKAGE[name]
+    for name in (
+        NOTIFICATION_OUTBOX,
+        NOTIFICATION_ATTEMPT_REGISTRATION,
+        NOTIFICATION_ATTEMPT_FINISH,
+        NOTIFICATION_INSPECT,
+        NOTIFICATION_RECEIVER_CONTRACT,
+        PAYMENT_NOTIFICATION_RESULT,
+        PAYMENT_NOTIFICATION_RECOVERY,
+        PAYMENT_NOTIFICATION_ISOLATION,
+        NOTIFICATION_REGISTERED_CRASH,
+        NOTIFICATION_CROSS_ORDER,
+    )
 }
 
 
@@ -239,6 +278,21 @@ def us3_required_pass_output():
     )
 
 
+def notification_required_pass_output():
+    return (
+        required_pass_output(NOTIFICATION_OUTBOX)
+        + required_pass_output(NOTIFICATION_ATTEMPT_REGISTRATION)
+        + required_pass_output(NOTIFICATION_ATTEMPT_FINISH)
+        + required_pass_output(NOTIFICATION_INSPECT)
+        + required_pass_output(NOTIFICATION_RECEIVER_CONTRACT)
+        + required_pass_output(PAYMENT_NOTIFICATION_RESULT)
+        + required_pass_output(PAYMENT_NOTIFICATION_RECOVERY)
+        + required_pass_output(PAYMENT_NOTIFICATION_ISOLATION)
+        + required_pass_output(NOTIFICATION_REGISTERED_CRASH)
+        + required_pass_output(NOTIFICATION_CROSS_ORDER)
+    )
+
+
 def all_required_pass_output():
     return (
         pr3_required_pass_output()
@@ -247,6 +301,7 @@ def all_required_pass_output():
         + us3_required_pass_output()
         + required_pass_output(CROSS_ENTRY_SECURITY)
         + required_pass_output(HTTP_DEMO)
+        + notification_required_pass_output()
     )
 
 
@@ -277,6 +332,16 @@ def roots_only_required_pass_output():
         + required_root_pass_output(TEST_US3_REPORT_SAFETY)
         + required_root_pass_output(CROSS_ENTRY_SECURITY)
         + required_root_pass_output(HTTP_DEMO)
+        + required_root_pass_output(NOTIFICATION_OUTBOX)
+        + required_root_pass_output(NOTIFICATION_ATTEMPT_REGISTRATION)
+        + required_root_pass_output(NOTIFICATION_ATTEMPT_FINISH)
+        + required_root_pass_output(NOTIFICATION_INSPECT)
+        + required_root_pass_output(NOTIFICATION_RECEIVER_CONTRACT)
+        + required_root_pass_output(PAYMENT_NOTIFICATION_RESULT)
+        + required_root_pass_output(PAYMENT_NOTIFICATION_RECOVERY)
+        + required_root_pass_output(PAYMENT_NOTIFICATION_ISOLATION)
+        + required_root_pass_output(NOTIFICATION_REGISTERED_CRASH)
+        + required_root_pass_output(NOTIFICATION_CROSS_ORDER)
     )
 
 
@@ -964,7 +1029,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
                 self.assertEqual(required.get(name), "missing")
         self.assertIn("required-test-missing", problems)
 
-    def test_us2_parser_accepts_all_twenty_six_required_roots(self):
+    def test_us2_parser_accepts_all_thirty_six_required_roots(self):
         _, problems = self.launcher._parse_test_output(
             PACKAGE_OK_OUTPUT + all_required_pass_output(), "", 0
         )
@@ -1225,6 +1290,105 @@ class CheckDBFoundationMockTests(unittest.TestCase):
                 )
                 self.assertIn(name, CI_MOD.DB_REQUIRED_TEST_KEYS)
 
+    def test_notification_required_bindings_are_exact_and_ordered(self):
+        expected_names = tuple(NOTIFICATION_REQUIRED_TEST_PACKAGE)
+        self.assertEqual(
+            tuple(MOD.REQUIRED_TEST_PACKAGES)[-len(expected_names):],
+            expected_names,
+        )
+        for name, package in NOTIFICATION_REQUIRED_TEST_PACKAGE.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    MOD.REQUIRED_TEST_PACKAGES.get(name), package
+                )
+                self.assertIn(name, CI_MOD.DB_REQUIRED_TEST_KEYS)
+
+    def test_notification_parser_requires_each_new_root_individually(self):
+        stdout = PACKAGE_OK_OUTPUT + all_required_pass_output()
+        for name in NOTIFICATION_REQUIRED_TEST_PACKAGE:
+            with self.subTest(name=name):
+                required, problems = (
+                    self.launcher._parse_required_test_results(
+                        without_test_events(stdout, name)
+                    )
+                )
+                self.assertEqual(required.get(name), "missing")
+                self.assertIn("required-test-missing", problems)
+        self.assertEqual(
+            tuple(NOTIFICATION_REQUIRED_TEST_PACKAGE)[-2:],
+            (
+                NOTIFICATION_REGISTERED_CRASH,
+                NOTIFICATION_CROSS_ORDER,
+            ),
+        )
+
+    def test_notification_parser_rejects_skip_fail_wrong_package_and_duplicate(
+        self,
+    ):
+        for target, package in NOTIFICATION_REQUIRED_TEST_PACKAGE.items():
+            wrong_package = (
+                HARNESS_PACKAGE
+                if package != HARNESS_PACKAGE
+                else TESTS_PACKAGE
+            )
+            for action in ("skip", "fail"):
+                with self.subTest(target=target, action=action):
+                    required, problems = (
+                        self.launcher._parse_required_test_results(
+                            replace_test_terminal(
+                                PACKAGE_OK_OUTPUT
+                                + all_required_pass_output(),
+                                package,
+                                target,
+                                action,
+                            )
+                        )
+                    )
+                    self.assertEqual(required.get(target), action)
+                    self.assertIn(
+                        "required-test-" + action, problems
+                    )
+            with self.subTest(target=target, action="duplicate"):
+                stdout = PACKAGE_OK_OUTPUT + all_required_pass_output()
+                stdout += json_event("run", package, target)
+                stdout += json_event(
+                    "pass", package, target, elapsed=0.01
+                )
+                required, _ = self.launcher._parse_required_test_results(
+                    stdout
+                )
+                self.assertEqual(required.get(target), "duplicate")
+            with self.subTest(target=target, action="wrong-package"):
+                stdout = without_test_events(
+                    PACKAGE_OK_OUTPUT + all_required_pass_output(), target
+                )
+                stdout += json_event("run", wrong_package, target)
+                stdout += json_event(
+                    "pass", wrong_package, target, elapsed=0.01
+                )
+                required, problems = (
+                    self.launcher._parse_required_test_results(stdout)
+                )
+                self.assertEqual(required.get(target), "wrong-package")
+                self.assertIn(
+                    "required-test-wrong-package", problems
+                )
+            with self.subTest(target=target, action="output-spoof"):
+                stdout = without_test_events(
+                    PACKAGE_OK_OUTPUT + all_required_pass_output(), target
+                )
+                stdout += json_event(
+                    "output",
+                    package,
+                    test=target,
+                    output="--- PASS: " + target + " (0.00s)\n",
+                )
+                required, problems = (
+                    self.launcher._parse_required_test_results(stdout)
+                )
+                self.assertEqual(required.get(target), "missing")
+                self.assertIn("required-test-missing", problems)
+
     def test_us1_parser_requires_new_storage_and_mock_roots(self):
         required, problems = self.launcher._parse_required_test_results(
             PACKAGE_OK_OUTPUT + pr3_required_pass_output()
@@ -1244,7 +1408,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
 
     def test_us1_parser_accepts_all_eleven_required_roots(self):
         # Historical US1 11-entry subset remains independently green in the
-        # larger 18-entry launcher mapping.
+        # larger 36-entry launcher mapping.
         required, problems = self.launcher._parse_required_test_results(
             PACKAGE_OK_OUTPUT + all_required_pass_output()
         )
@@ -1265,7 +1429,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(required.get(name), "pass")
 
-    def test_parser_accepts_all_twenty_six_required_roots(self):
+    def test_parser_accepts_all_thirty_six_required_roots(self):
         _, problems = self.launcher._parse_test_output(
             PACKAGE_OK_OUTPUT + all_required_pass_output(), "", 0
         )

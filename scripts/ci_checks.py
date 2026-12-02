@@ -467,6 +467,16 @@ DB_REQUIRED_TEST_KEYS = (
     "TestUS3ReportSafety",
     "TestCrossEntrySecurity",
     "TestHTTPDemo",
+    "TestNotificationOutboxIntegration",
+    "TestNotificationAttemptRegistrationIntegration",
+    "TestNotificationAttemptFinishIntegration",
+    "TestNotificationInspectIntegration",
+    "TestNotificationReceiverContractIntegration",
+    "TestPaymentNotificationResult",
+    "TestPaymentNotificationRecovery",
+    "TestPaymentNotificationIsolation",
+    "TestNotificationRegisteredCrashIntegration",
+    "TestNotificationCrossOrderDeliveryIntegration",
 )
 DB_PACKAGE_KEYS = (
     "internal/postgres",
@@ -482,7 +492,7 @@ DB_PACKAGE_KEYS = (
 # US1 core roots, query/HTTP contract roots, payment-directive
 # protocol/client/consumer roots, runtime/router wiring, the US3
 # query-scenario/reconciliation/cancellation additions, and the final
-# TestReleaseGates delivery root. The twenty-six DB integration checks
+# TestReleaseGates delivery root. The thirty-six DB integration checks
 # (including the explicit lifecycle subtest) are build-tagged integration and
 # remain required in the DB launcher (REQUIRED_TEST_PACKAGES), not in the
 # untagged default ./... gate.

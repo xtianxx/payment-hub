@@ -1,6 +1,6 @@
 # 验收指南：支付结果通知
 
-**状态**：计划阶段验收指南。以下是待实现的验收场景，不是已运行的结果；通知专用测试入口尚未实现。
+**状态**：本地 Mock 验收指南。场景与通过依据不是执行结果；实际结果以当次报告和测试事件为准。
 
 **依据**：[规格](spec.md)、[数据模型](data-model.md)、[通知 HTTP 契约](contracts/notification-http.md)。
 
@@ -22,6 +22,10 @@
 3. 让 Mock 对有效重发返回确认；核对 Hub 已可靠保存确认并停止自动投递。继续观察至原本可再次重试的时点，确认没有第三次请求。
 
 **通过依据**：Mock 收到两次请求，独立观察的处理效果只有一次；Hub 只在第二次取得有效确认后记为「已确认」。接收记录只有一行不能替代处理效果计数。
+
+真实进程故障场景由 `TestPaymentNotificationRecovery` 的 `receiver process crash before ack retries the original notification` 用例覆盖：在 Mock 已保存且 Hub 尚未确认时终止接收进程，在原地址用同一持久数据重启，不重启 Hub。首次成功保存、同 ID 自动续投、单次 Mock 效果和无下一次尝试分别观测。
+
+同一用例在读到 Hub 已持久 `CONFIRMED` 且无下次投递后，再重启同一隔离数据库和 schema 上的 Mock。测试客户端重放原通知并校验同 ID 的有效确认；Mock 持久效果仍为 1，Hub 登记次数不变。这次手工重放不计入 Hub 实发，也不提供 Hub 手动补发能力。
 
 ## 3. 签名正确但订单错配：拒收且不占用通知 ID
 
@@ -64,8 +68,8 @@
 
 | 场景 | 通过依据 |
 |---|---|
-| 支付结果保存未提交／已提交但提交答复丢失 | 未提交时没有新确认、核实依据与待发通知的部分提交，也没有外发请求；已提交时读回三项事实，恢复原通知 ID，不重新付款。分别核对 Mock 付款调用次数，不用交易行数推断。 |
-| 尝试登记或结案的提交结果不明 | 查不实已登记就不发请求；若登记已提交，读回同一序号，不多扣一次。若确认结案已提交，读回尝试结果与「已确认」，不重发、不改记耗尽；若未提交，按已保存事实恢复，不声称已经确认。 |
+| 支付结果保存未提交／已提交但提交答复丢失 | 在数据库提交调用边界让 Hub 得到不确定结果，用独立连接核实实际提交与未提交两条分支；仅丢弃客户端 HTTP 答复不能代替。未提交时没有新确认、核实依据与待发通知的部分提交，也没有外发请求；已提交时读回三项事实，恢复原通知 ID，不重新付款。分别核对 Mock 付款调用次数，不用交易行数推断。 |
+| 尝试登记或结案的提交结果不明 | 同样在各自的数据库提交调用边界注入，并独立核实是否提交。查不实已登记就不发请求；若登记已提交，读回同一序号，不多扣一次。若确认结案已提交，读回尝试结果与「已确认」，不重发、不改记耗尽；若未提交，按已保存事实恢复，不声称已经确认。 |
 | Hub 已收齐有效确认、尚未可靠保存就宕机 | 单独于场景 5 制造进程退出，重启后若仍有额度，按原截止时间及间隔用原通知 ID 重发；Mock 只再次确认，处理效果总数为一。 |
 | Mock 已可靠接收、回确认前宕机 | 用同一份接收数据重启 Mock；收到原通知后再次确认，独立计数的处理效果仍为一。Hub 停止自动投递后，由测试再交付同一有效通知，验证去重记录不会随 Hub 停投或 Mock 重启而消失。 |
 | 接收端暂不可用后恢复 | 在接收端不可用时，支付提交与查单不等待通知响应；在额度内恢复接收端后，沿用原通知 ID 并最终确认。 |
@@ -74,17 +78,48 @@
 | 不使用代理 | 将 Hub 测试环境的代理配置指向可用的隔离代理。先让独立对照客户端经它向同一个回环 Mock 发送探测请求，确认代理确实可达且观察点能记录该请求。再运行 Hub 通知：Mock 直接收到通知并确认，代理观察到的 Hub 通知请求为零；仅看到 Mock 收到通知不足以证明未经过代理。 |
 | 无效签名与同 ID 异义 | 缺少或伪造签名、签名后篡改正文、错用接入方密钥均不确认、不占用未接收的 ID、不产生效果；正确样本随后可被接收。同 ID 异义另测：即使验签且订单关联有效，也不确认、不覆盖原记录，不增加处理效果。 |
 | 并发接收同一通知 | 由测试并发交付两份同 ID、同内容且签名和订单关联有效的通知，用受控停点保证两个请求在首次接收完成前重叠。在不制造超时的情况下，两份均应在可靠接收后获得同 ID 的有效确认；独立观察的 Mock 处理效果总数为一。 |
-| 只有 `200` 或确认正文异常 | 空正文、格式错误、缺失或重复 ID、其他 `2xx` 都不确认；错误 ID 与迟到响应分别见场景 4、5。只有符合契约且已可靠保存的有效确认停止重试。 |
-| 响应媒体类型缺失或错误 | 使用相同的 `200`、合法 JSON 和匹配 ID，分别省略 `Content-Type`、声明 `text/plain`，以及声明 `application/json` 作对照。前两种不确认，继续按原预算处理；只有第三种符合确认格式，且确认可靠保存后才停止重试。 |
+| 跨订单乱序 | A 先确认，首次投递在 Mock 持久接收前失败；B 后确认，却在 A 重试前被可靠接收。分别观测支付确认 A → B、首次可靠接收 B → A，两个订单各保持正确关联、一次处理效果和原查单结果。用受控时间安排重试，不靠固定睡眠。 |
+| 请求正文有重复键 | 用正确密钥签实际含重复字段的正文，确认接收端仍拒绝、不占用通知 ID、不产生效果；随后同 ID 的正确样本可被接收。 |
+| 只有 `200` 或确认正文异常 | 空正文、格式错误、缺失或重复 `notification_id`、其他 `2xx` 都不确认；错误 ID 与迟到响应分别见场景 4、5。在正文大小上限内，其他字段重复不影响合法确认。只有符合契约且已可靠保存的有效确认停止重试。 |
+| 请求与确认正文大小边界 | 请求恰好 4096 字节可被接收；多 1 字节时即使签名正确也不确认、不占用 ID、不增加效果。确认恰好 65536 字节且满足其余条件则有效；多 1 字节不算确认。通过额外空白或无关字段构造边界。 |
+| 响应 `Content-Type` 不符合契约 | 保持 `200`、合法 JSON 和匹配 ID，分开验证省略该头、语法无效（如 `application/json; charset`）、媒体类型错误（如 `text/plain`）。三者均不确认；有效 `application/json` 作正向对照，且确认可靠保存后才停止重试。 |
 | 维护者只读排查与脱敏 | 从原支付 ID 查到通知 ID、登记次数、当前状态和最近已知脱敏失败类别；无可靠类别不猜测。不输出签名、密钥、完整正文或原始错误，不新增接入方接口。 |
 
 ## 8. 执行入口与证据
 
-- **现有回归入口**：实现后用仓库现有数据库集成入口复验支付与查单；`GO`、`CACHE` 和 `OUT` 分别为已准备的 Go 绝对路径、仓库外缓存路径和本次全新产物路径：
+- **本地配置**：`PAYMENT_HUB_NOTIFICATION_DESTINATIONS` 为按接入方 ID 索引的 JSON 对象，每项只含 `url`、`key`。未设置、空字符串或 `{}` 表示禁用。使用 Hub 所在网络可直连的回环地址及显式端口；每个接入方使用不同通知密钥，不复用支付 API Key。仅示意（测试占位值）：
 
   ```sh
-  bash scripts/check.sh --scope db --go "$GO" --cache-dir "$CACHE" --artifact-root "$OUT"
+  export PAYMENT_HUB_NOTIFICATION_DESTINATIONS='{"demo-client":{"url":"http://127.0.0.1:18080/notify","key":"mock-only-placeholder"}}'
   ```
 
-  该命令现在不会执行尚未实现的通知场景；实现时须将通知用例接入既有验证入口，并核对报告确实有用例执行、没有跳过。
-- **证据**：保存实际命令、退出码、运行 ID、已登记尝试数、实发数、Mock 处理效果数与各自观察来源；记录未运行项和原因。保持隔离资源可清理，凭据和敏感原始产物不入库。本期不把压测、真实商户接入或部署当作验收条件。
+  现有 `PAYMENT_HUB_CLIENT_ID`、`PAYMENT_HUB_API_KEY` 的支付鉴权语义不变。不要将真实配置、密钥或完整通知正文写入运行产物。
+
+- **维护者只读查询**：在隔离环境中用已有只读数据库凭据进入 `psql`，从查单取得支付 ID 后执行：
+
+  ```sql
+  \prompt '支付 ID: ' payment_id
+  BEGIN READ ONLY;
+  SELECT id AS notification_id, attempt_count, status, last_failure
+    FROM payment_notifications
+   WHERE payment_order_id = :'payment_id'::uuid;
+  COMMIT;
+  ```
+
+  `PENDING`、`CONFIRMED`、`EXHAUSTED` 分别表示待确认、已确认、重试耗尽。`attempt_count` 是登记次数，不等于实发；`last_failure` 是最近一次可靠观测到的脱敏失败类别。后续因宕机无法获知新原因时保留旧值；从未获得可靠原因时为空。查询无结果表示没有该支付 ID 的通知记录，不证明支付失败。
+
+- **执行入口**：`GO` 为已准备的 Go 绝对路径，`CACHE` 为仓库外缓存路径。两道门禁各用一个全新的仓库外产物路径：
+
+  ```sh
+  "$GO" test -count=1 ./internal/notification ./internal/app
+  bash scripts/check.sh --scope db --go "$GO" --cache-dir "$CACHE" --artifact-root "$DB_OUT"
+  python3 -B scripts/build-images.py --go "$GO" --cache-dir "$CACHE" --artifact-root "$IMAGE_OUT"
+  ```
+
+  数据库门禁含 `TestPaymentNotificationResult`、`TestPaymentNotificationRecovery`、`TestPaymentNotificationIsolation`，以及 `TestNotificationReceiverContractIntegration`、`TestNotificationRegisteredCrashIntegration`、`TestNotificationCrossOrderDeliveryIntegration` 和四个 `internal/postgres` 通知用例。核对必跑结果映射和实际测试事件，不能把跳过当作通过。若在目录名不是 `payment-hub` 的工作树中验证，用仓库外名为 `payment-hub` 的同源副本运行数据库门禁，保留未提交源码；不要改动原有目录名断言。
+
+  新迁移使数据库门禁需要新的迁移镜像。若提示镜像缺失，可在独立产物目录用 `python3 -B scripts/check-db-foundation.py --prepare-images --cleanup-owned-resources --go "$GO" --cache-dir "$CACHE" --artifact-root "$DB_PREP_OUT"` 按当前迁移清单构建并验收；不要给旧镜像重新打标签。错误确认用例在确认最终重试确实排在 30 秒后之后，只推进该隔离夹具的到期时间；真实库的存储用例用可控时钟分别证明提前登记被拒、到期可登记。
+
+  `TestAckContractMatrix` 分开验证省略、语法无效、媒体类型错误三种响应 `Content-Type`，并覆盖重复 `notification_id` 与重复其他字段的不同处理。正确签名但请求有重复键由 `TestNotificationReceiverContractIntegration` 验证；跨订单乱序由 `TestNotificationCrossOrderDeliveryIntegration` 独立验证。`TestNotificationRegisteredCrashIntegration` 含真实 worker 子进程的两个退出停点、三次登记零实发，以及真实 HTTP 与数据库的末次截止双时间线。配对构建入口会直接验收刚构建的两个 `linux/amd64` 镜像；仅当已有与当前源码匹配的两个镜像和构建记录时，才单独使用 `check.sh --scope image`（见[开发指南](../../docs/development.md)）。核对 Hub 和迁移镜像均以 `1,2,3,4` 为已应用版本集合。
+
+- **证据**：在仓库外的 `notification-acceptance.md` 记录实际命令、退出码、运行 ID 和未执行项。登记次数看 Hub 持久行，实发次数看独立 HTTP 观察器，Mock 效果数看接收端持久效果，通知是否确认看 Hub 持久终态；不得互相代替。凭据和敏感原始产物不入库。本期不把压测、真实商户接入或部署当作验收条件。
