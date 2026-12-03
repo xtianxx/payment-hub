@@ -548,7 +548,7 @@ func t022MissingMigrationScenario(t *testing.T, artifacts *Artifacts, binary, re
 		t.Fatal("application integration auto-created objects in the empty schema")
 	}
 	after := t022ReadPublicState(t, admin)
-	if !slices.Equal(after.applied, []int64{1, 2, 3, 4}) || !slices.Equal(before.applied, after.applied) {
+	if !slices.Equal(after.applied, []int64{1, 2, 3, 4, 5}) || !slices.Equal(before.applied, after.applied) {
 		t.Fatal("application integration public Goose versions changed")
 	}
 	if before.paymentOrders != after.paymentOrders || before.mockTransactions != after.mockTransactions ||

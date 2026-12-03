@@ -87,6 +87,9 @@ type runtimeDeps struct {
 	// dependency literals and the disabled runtime keep their existing
 	// signature and behavior.
 	newNotificationBusiness func(context.Context, runtimeDatabase, *TestMode, notificationConfig) (httpapi.PaymentSubmitter, httpapi.PaymentQuerier, notificationRunner, error)
+	// Refunds reuse the runtime pool and admission gate without changing the
+	// existing payment/notification factories or readyz-only test fakes.
+	newRefundBusiness func(context.Context, runtimeDatabase, *TestMode) (refundBusinessPort, error)
 	// businessRequired makes a missing or failing business factory a startup
 	// failure. Old test dependency literals leave it false to keep their
 	// explicit readyz-only scope.
@@ -144,6 +147,7 @@ func realRuntimeDeps() runtimeDeps {
 		},
 		newBusiness:             productionNewBusiness,
 		newNotificationBusiness: productionNewNotificationBusiness,
+		newRefundBusiness:       productionNewRefundBusiness,
 		businessRequired:        true,
 	}
 }
@@ -251,19 +255,19 @@ func (db *pgxpoolRuntimeDatabase) CheckMigrations(ctx context.Context) error {
 }
 
 // validateMigrationState requires exactly the known applied versions 1 through
-// 4 and rejects any unknown version. Version 0 is the goose bookkeeping row and
-// is filtered before this check. Notification migration 00004 is part of the
-// required baseline; accepting only 1-3 would let the application start
-// without the notification table.
+// 5 and rejects any unknown version. Version 0 is the goose bookkeeping row
+// and is filtered before this check. Both the notification and refund
+// migrations are required before the application starts.
 func validateMigrationState(latest map[int64]bool) error {
-	for _, version := range []int64{1, 2, 3, 4} {
+	const latestKnownVersion int64 = 5
+	for version := int64(1); version <= latestKnownVersion; version++ {
 		applied, ok := latest[version]
 		if !ok || !applied {
 			return errMigrationState
 		}
 	}
 	for version := range latest {
-		if version < 1 || version > 4 {
+		if version < 1 || version > latestKnownVersion {
 			return errMigrationState
 		}
 	}

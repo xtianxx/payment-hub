@@ -150,7 +150,7 @@ PAYMENT_DIRECTIVE_DEFAULT_ROOTS = (
 
 # Explicit DB-launcher integration bindings in frozen order: the original
 # harness, storage/mock, US1/US2/US3, cross-entry and HTTP-demo roots, followed
-# by the payment-notification delivery roots.
+# by the payment-notification delivery roots and the seven refund roots.
 EXPECTED_DB_REQUIRED = {
     "TestCommitHookIntegrationHidesReplyAfterRealCommit": HARNESS,
     "TestHarnessProcessPreservesParentStateIntegration": HARNESS,
@@ -188,9 +188,18 @@ EXPECTED_DB_REQUIRED = {
     "TestPaymentNotificationIsolation": TESTS,
     "TestNotificationRegisteredCrashIntegration": HARNESS,
     "TestNotificationCrossOrderDeliveryIntegration": HARNESS,
+    # Refund roots appended after the notification block in the T036 fixed
+    # order. They stay out of the historical pre-delivery prefix.
+    "TestRefundSchema": POSTGRES,
+    "TestRefundBasic": TESTS,
+    "TestRefundConcurrency": TESTS,
+    "TestRefundMockTerminalEvidence": MOCK,
+    "TestRefundRecovery": TESTS,
+    "TestRefundLateRequest": TESTS,
+    "TestRefundMigrationRecovery": TESTS,
 }
 # Delivery additions appended after the historical 25-entry DB inventory. Keep
-# them out of the pre-delivery prefix assertion; the full 36-entry order is
+# them out of the pre-delivery prefix assertion; the full 43-entry order is
 # asserted separately.
 EXPECTED_NOTIFICATION_DB_REQUIRED = {
     name: EXPECTED_DB_REQUIRED[name]
@@ -207,11 +216,24 @@ EXPECTED_NOTIFICATION_DB_REQUIRED = {
         "TestNotificationCrossOrderDeliveryIntegration",
     )
 }
+EXPECTED_REFUND_DB_REQUIRED = {
+    name: EXPECTED_DB_REQUIRED[name]
+    for name in (
+        "TestRefundSchema",
+        "TestRefundBasic",
+        "TestRefundConcurrency",
+        "TestRefundMockTerminalEvidence",
+        "TestRefundRecovery",
+        "TestRefundLateRequest",
+        "TestRefundMigrationRecovery",
+    )
+}
 EXPECTED_PRE_DELIVERY_DB_REQUIRED = {
     name: package
     for name, package in EXPECTED_DB_REQUIRED.items()
     if name != "TestHTTPDemo"
     and name not in EXPECTED_NOTIFICATION_DB_REQUIRED
+    and name not in EXPECTED_REFUND_DB_REQUIRED
 }
 EXPECTED_PR3_DB_REQUIRED = {
     name: package
@@ -1336,7 +1358,7 @@ class DefaultInventoryTests(unittest.TestCase):
                 self.assertIn(name, MOD.DB_REQUIRED_TEST_KEYS)
                 self.assertNotIn(name, MOD.DEFAULT_REQUIRED_TESTS)
 
-    def test_db_required_keys_are_the_thirty_six_explicit_bindings(self):
+    def test_db_required_keys_are_the_forty_three_explicit_bindings(self):
         self.assertEqual(
             MOD.DB_REQUIRED_TEST_KEYS,
             (
@@ -1376,21 +1398,37 @@ class DefaultInventoryTests(unittest.TestCase):
                 "TestPaymentNotificationIsolation",
                 "TestNotificationRegisteredCrashIntegration",
                 "TestNotificationCrossOrderDeliveryIntegration",
+                "TestRefundSchema",
+                "TestRefundBasic",
+                "TestRefundConcurrency",
+                "TestRefundMockTerminalEvidence",
+                "TestRefundRecovery",
+                "TestRefundLateRequest",
+                "TestRefundMigrationRecovery",
             ),
         )
         self.assertEqual(
             tuple(MOD.DB_REQUIRED_TEST_KEYS), tuple(EXPECTED_DB_REQUIRED)
         )
-        self.assertEqual(len(MOD.DB_REQUIRED_TEST_KEYS), 36)
+        self.assertEqual(len(MOD.DB_REQUIRED_TEST_KEYS), 43)
         self.assertEqual(
             tuple(MOD.DB_REQUIRED_TEST_KEYS)[
                 : len(EXPECTED_PRE_DELIVERY_DB_REQUIRED)
             ],
             tuple(EXPECTED_PRE_DELIVERY_DB_REQUIRED),
         )
+        notification_block = tuple(MOD.DB_REQUIRED_TEST_KEYS)[
+            -len(EXPECTED_REFUND_DB_REQUIRED)
+            - len(EXPECTED_NOTIFICATION_DB_REQUIRED):
+            -len(EXPECTED_REFUND_DB_REQUIRED)
+        ]
         self.assertEqual(
-            tuple(MOD.DB_REQUIRED_TEST_KEYS)[-len(EXPECTED_NOTIFICATION_DB_REQUIRED):],
+            notification_block,
             tuple(EXPECTED_NOTIFICATION_DB_REQUIRED),
+        )
+        self.assertEqual(
+            tuple(MOD.DB_REQUIRED_TEST_KEYS)[-len(EXPECTED_REFUND_DB_REQUIRED):],
+            tuple(EXPECTED_REFUND_DB_REQUIRED),
         )
         self.assertEqual(
             tuple(EXPECTED_NOTIFICATION_DB_REQUIRED)[:2],
@@ -1541,10 +1579,29 @@ class DefaultInventoryTests(unittest.TestCase):
                 self.assertEqual(EXPECTED_DB_REQUIRED[name], TESTS)
                 self.assertNotEqual(EXPECTED_DB_REQUIRED[name], HARNESS)
                 self.assertIn(name, MOD.DB_REQUIRED_TEST_KEYS)
+        self.assertEqual(EXPECTED_DB_REQUIRED["TestRefundSchema"], POSTGRES)
+        self.assertNotEqual(EXPECTED_DB_REQUIRED["TestRefundSchema"], HARNESS)
+        self.assertEqual(
+            EXPECTED_DB_REQUIRED["TestRefundMockTerminalEvidence"], MOCK
+        )
+        self.assertNotEqual(
+            EXPECTED_DB_REQUIRED["TestRefundMockTerminalEvidence"], HARNESS
+        )
+        for name in (
+            "TestRefundBasic",
+            "TestRefundConcurrency",
+            "TestRefundRecovery",
+            "TestRefundLateRequest",
+            "TestRefundMigrationRecovery",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(EXPECTED_DB_REQUIRED[name], TESTS)
+                self.assertNotEqual(EXPECTED_DB_REQUIRED[name], HARNESS)
+                self.assertIn(name, MOD.DB_REQUIRED_TEST_KEYS)
 
 
 class DbRequiredParserTests(unittest.TestCase):
-    """Parser-level DB launcher inventory for the thirty-six explicit bindings."""
+    """Parser-level DB launcher inventory for the forty-three explicit bindings."""
 
     def parse(self, stdout, required=None):
         mapping = {
@@ -1565,7 +1622,7 @@ class DbRequiredParserTests(unittest.TestCase):
             (POSTGRES, MOCK, HARNESS, TESTS), EXPECTED_DB_REQUIRED
         )
 
-    def test_full_thirty_six_binding_stream_is_green(self):
+    def test_full_forty_three_binding_stream_is_green(self):
         result = self.parse(self.full_stream())
         self.assertEqual(result["problems"], [])
         self.assertEqual(
@@ -1892,6 +1949,86 @@ class DbRequiredParserTests(unittest.TestCase):
             "TestUS3ReportSafety",
         )
         for target in targets:
+            package = EXPECTED_DB_REQUIRED[target]
+            with self.subTest(target=target, mutation="missing"):
+                result = self.parse(
+                    without_test_events(self.full_stream(), target)
+                )
+                self.assertEqual(
+                    result["required_test_results"].get(target), "missing"
+                )
+                self.assertIn("required-test-missing", result["problems"])
+            for action in ("skip", "fail"):
+                with self.subTest(target=target, mutation=action):
+                    result = self.parse(
+                        replace_test_terminal(
+                            self.full_stream(), package, target, action
+                        )
+                    )
+                    self.assertEqual(
+                        result["required_test_results"].get(target), action
+                    )
+                    self.assertIn(
+                        "required-test-" + action, result["problems"]
+                    )
+            with self.subTest(target=target, mutation="wrong-package"):
+                wrong_package = HARNESS if package != HARNESS else APP
+                stdout = without_test_events(self.full_stream(), target)
+                stdout += event("run", wrong_package, target)
+                stdout += event("pass", wrong_package, target, elapsed=0.01)
+                result = self.parse(stdout)
+                self.assertEqual(
+                    result["required_test_results"].get(target),
+                    "wrong-package",
+                )
+                self.assertIn(
+                    "required-test-wrong-package", result["problems"]
+                )
+            with self.subTest(target=target, mutation="duplicate"):
+                stdout = self.full_stream()
+                stdout += event("run", package, target)
+                stdout += event("pass", package, target, elapsed=0.01)
+                result = self.parse(stdout)
+                self.assertEqual(
+                    result["required_test_results"].get(target), "duplicate"
+                )
+            with self.subTest(target=target, mutation="output-spoof"):
+                stdout = without_test_events(self.full_stream(), target)
+                stdout += event(
+                    "output",
+                    package,
+                    test=target,
+                    output="--- PASS: " + target + " (0.00s)\n",
+                )
+                result = self.parse(stdout)
+                self.assertEqual(
+                    result["required_test_results"].get(target), "missing"
+                )
+                self.assertIn("required-test-missing", result["problems"])
+
+    def test_refund_db_bindings_are_exact(self):
+        for name, package in (
+            ("TestRefundSchema", POSTGRES),
+            ("TestRefundBasic", TESTS),
+            ("TestRefundConcurrency", TESTS),
+            ("TestRefundMockTerminalEvidence", MOCK),
+            ("TestRefundRecovery", TESTS),
+            ("TestRefundLateRequest", TESTS),
+            ("TestRefundMigrationRecovery", TESTS),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(EXPECTED_DB_REQUIRED[name], package)
+                self.assertIn(name, MOD.DB_REQUIRED_TEST_KEYS)
+                self.assertEqual(
+                    MOD.DB_REQUIRED_TEST_KEYS[
+                        MOD.DB_REQUIRED_TEST_KEYS.index(name)
+                    ],
+                    name,
+                )
+                self.assertNotEqual(package, HARNESS)
+
+    def test_refund_db_roots_mutations_are_not_green(self):
+        for target in EXPECTED_REFUND_DB_REQUIRED:
             package = EXPECTED_DB_REQUIRED[target]
             with self.subTest(target=target, mutation="missing"):
                 result = self.parse(
@@ -4385,7 +4522,7 @@ class ExportReportsTests(unittest.TestCase):
         self.assertEqual(safe["error"], "unsafe-field-required_test_results")
         self.assertNotEqual(safe.get("result"), "pass")
 
-    def test_export_db_old_fail_report_backfills_thirty_six_non_green(self):
+    def test_export_db_old_fail_report_backfills_forty_three_non_green(self):
         value = self.db_report(result="fail")
         value["tests"]["required_test_results"] = {
             name: "pass" for name in EXPECTED_PR3_DB_REQUIRED
@@ -4437,6 +4574,13 @@ class ExportReportsTests(unittest.TestCase):
             "TestPaymentNotificationIsolation",
             "TestNotificationRegisteredCrashIntegration",
             "TestNotificationCrossOrderDeliveryIntegration",
+            "TestRefundSchema",
+            "TestRefundBasic",
+            "TestRefundConcurrency",
+            "TestRefundMockTerminalEvidence",
+            "TestRefundRecovery",
+            "TestRefundLateRequest",
+            "TestRefundMigrationRecovery",
         ):
             with self.subTest(name=name):
                 self.assertEqual(
@@ -4444,19 +4588,20 @@ class ExportReportsTests(unittest.TestCase):
                 )
 
     def test_export_db_required_results_cover_eleven_bindings(self):
-        # Historical 11-entry subset remains present in the 36-entry report.
+        # Historical 11-entry subset remains present in the 43-entry report.
         required = self.db_report()["tests"]["required_test_results"]
         for name in EXPECTED_LEGACY_DB_REQUIRED:
             with self.subTest(name=name):
                 self.assertIn(name, required)
 
-    def test_export_db_required_results_cover_thirty_six_bindings(self):
+    def test_export_db_required_results_cover_forty_three_bindings(self):
         self.assertEqual(
             set(self.db_report()["tests"]["required_test_results"]),
             set(EXPECTED_DB_REQUIRED),
         )
-        self.assertEqual(len(EXPECTED_DB_REQUIRED), 36)
+        self.assertEqual(len(EXPECTED_DB_REQUIRED), 43)
         self.assertEqual(len(EXPECTED_NOTIFICATION_DB_REQUIRED), 10)
+        self.assertEqual(len(EXPECTED_REFUND_DB_REQUIRED), 7)
         self.assertEqual(len(EXPECTED_PRE_DELIVERY_DB_REQUIRED), 25)
 
     def test_export_db_old_report_missing_notification_root_cannot_pass(self):

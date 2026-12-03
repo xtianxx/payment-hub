@@ -118,6 +118,12 @@ func TestQueryScenarioAdapter(t *testing.T) {
 		}
 
 		env = &testmodeTestEnv{values: map[string]string{queryAdapterVersionEnv: "3"}}
+		version, err = LoadTestModeControlVersion(env.lookup)
+		if err != nil || version != testcontrol.Version3 {
+			t.Fatal("explicit refund-control configuration was rejected")
+		}
+
+		env = &testmodeTestEnv{values: map[string]string{queryAdapterVersionEnv: "4"}}
 		if _, err := LoadTestModeControlVersion(env.lookup); !errors.Is(err, ErrTestModeConfig) {
 			t.Fatal("unsupported protocol version was accepted")
 		}
