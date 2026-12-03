@@ -70,14 +70,14 @@ func (q QueryCall) Directive() (QueryScenario, bool) {
 // QueryEntry records one v2 query call and returns a token carrying the
 // observer-selected scenario, if any.
 func (c *Client) QueryEntry(ctx context.Context, orderID string) (QueryCall, error) {
-	if c == nil || !c.valid || c.version != Version2 {
+	if c == nil || !c.valid || c.version < Version2 {
 		if c != nil {
 			c.latchFault()
 		}
 		return QueryCall{}, ErrControlFault
 	}
 	op, err := c.startOperation(ctx, func() bool {
-		return c.version == Version2 && validUUIDv4(orderID)
+		return c.version >= Version2 && validUUIDv4(orderID)
 	})
 	if err != nil {
 		return QueryCall{}, err
@@ -94,7 +94,7 @@ func (c *Client) QueryEntry(ctx context.Context, orderID string) (QueryCall, err
 	defer cancel()
 
 	frame := Frame{
-		Version:    Version2,
+		Version:    c.version,
 		Type:       TypeCall,
 		RunID:      c.session.RunID,
 		Epoch:      c.session.Epoch,
@@ -140,7 +140,7 @@ func (c *Client) QueryEntry(ctx context.Context, orderID string) (QueryCall, err
 // once. The token is consumed by the QUERY_APPLIED reach.
 func (c *Client) QueryApplied(ctx context.Context, token QueryCall, actual QueryOutcome) error {
 	op, err := c.startOperation(ctx, func() bool {
-		if c.version != Version2 || !validQueryOutcome(actual) {
+		if c.version < Version2 || !validQueryOutcome(actual) {
 			return false
 		}
 		state := token.state
@@ -171,7 +171,7 @@ func (c *Client) QueryApplied(ctx context.Context, token QueryCall, actual Query
 	callSeq := token.state.seq
 	outcome := actual
 	frame := Frame{
-		Version:      Version2,
+		Version:      c.version,
 		Type:         TypeReach,
 		RunID:        c.session.RunID,
 		Epoch:        c.session.Epoch,
@@ -201,6 +201,212 @@ type paymentCallState struct {
 	orderID   string
 	directive *Directive
 	committed bool
+}
+
+// RefundCall is the result of one v3 refund control call: an initiation or a
+// read-only verification. Its directive is the observer-selected result or
+// injected evidence mode for exactly this call; the zero value carries none.
+// Unlike PaymentCall it has no later proof reach in this phase.
+type RefundCall struct {
+	directive *Directive
+}
+
+// Directive returns the selected refund result directive as a value copy.
+func (r RefundCall) Directive() (Directive, bool) {
+	if r.directive == nil {
+		return "", false
+	}
+	return *r.directive, true
+}
+
+// RefundInitiation records one v3 refund initiation entry. The order ID is the
+// Hub refund UUID. A hold may block the entry and select an explicit FAILED or
+// SUCCEEDED directive for this call; without a hold the ACK carries no
+// directive and the Mock keeps its normal default.
+func (c *Client) RefundInitiation(ctx context.Context, refundID string) (RefundCall, error) {
+	if c == nil || !c.valid || c.version != Version3 {
+		if c != nil {
+			c.latchFault()
+		}
+		return RefundCall{}, ErrControlFault
+	}
+	op, err := c.startOperation(ctx, func() bool {
+		return c.version == Version3 && validUUIDv4(refundID)
+	})
+	if err != nil {
+		return RefundCall{}, err
+	}
+	failed := true
+	defer func() {
+		c.finishOperation(failed)
+	}()
+
+	opCtx, cancel, ok := newClientOperationContext(ctx)
+	if !ok {
+		return RefundCall{}, ErrControlFault
+	}
+	defer cancel()
+
+	frame := Frame{
+		Version:    c.version,
+		Type:       TypeCall,
+		RunID:      c.session.RunID,
+		Epoch:      c.session.Epoch,
+		Generation: c.session.Generation,
+		Seq:        op.seq,
+		EventID:    op.eventID,
+		Kind:       KindRefundInitiation,
+		OrderID:    refundID,
+	}
+	ack, err := exchangeFrame(opCtx, c.session.Socket, frame, validateClientAck, c.trackConn, c.untrackConn)
+	if err != nil {
+		return RefundCall{}, ErrControlFault
+	}
+
+	var directive *Directive
+	if ack.Directive != nil {
+		value := *ack.Directive
+		directive = &value
+	}
+	failed = false
+	return RefundCall{directive: directive}, nil
+}
+
+// RefundVerification records one v3 read-only refund verification entry. It
+// never selects a result and never triggers a Mock refund effect.
+func (c *Client) RefundVerification(ctx context.Context, refundID string) error {
+	_, err := c.RefundVerificationCall(ctx, refundID)
+	return err
+}
+
+// RefundVerificationCall records the one v3 read-only verification entry and
+// returns the optional injected evidence directive bound to that call. A normal
+// call carries no directive. The token never selects a refund effect.
+func (c *Client) RefundVerificationCall(ctx context.Context, refundID string) (RefundCall, error) {
+	if c == nil || !c.valid || c.version != Version3 {
+		if c != nil {
+			c.latchFault()
+		}
+		return RefundCall{}, ErrControlFault
+	}
+	op, err := c.startOperation(ctx, func() bool {
+		return c.version == Version3 && validUUIDv4(refundID)
+	})
+	if err != nil {
+		return RefundCall{}, err
+	}
+	failed := true
+	defer func() {
+		c.finishOperation(failed)
+	}()
+
+	opCtx, cancel, ok := newClientOperationContext(ctx)
+	if !ok {
+		return RefundCall{}, ErrControlFault
+	}
+	defer cancel()
+
+	frame := Frame{
+		Version:    c.version,
+		Type:       TypeCall,
+		RunID:      c.session.RunID,
+		Epoch:      c.session.Epoch,
+		Generation: c.session.Generation,
+		Seq:        op.seq,
+		EventID:    op.eventID,
+		Kind:       KindRefundVerification,
+		OrderID:    refundID,
+	}
+	ack, err := exchangeFrame(opCtx, c.session.Socket, frame, validateClientAck, c.trackConn, c.untrackConn)
+	if err != nil {
+		return RefundCall{}, ErrControlFault
+	}
+	if ack.QueryDirective != nil {
+		return RefundCall{}, ErrControlFault
+	}
+	var directive *Directive
+	if ack.Directive != nil {
+		value := *ack.Directive
+		directive = &value
+	}
+	failed = false
+	return RefundCall{directive: directive}, nil
+}
+
+// RefundReach records one v3 pre-commit or post-commit refund phase reach. The
+// order ID is the Hub refund UUID. A pre-commit hold may release
+// rollback_hidden, which returns ErrRollbackHidden only after that explicit
+// decision; transport failures and timeouts never masquerade as a rollback. A
+// post-commit hold may release reply_hidden, which returns ErrReplyHidden.
+func (c *Client) RefundReach(ctx context.Context, point Point, refundID string) error {
+	return c.refundReach(ctx, point, refundID, clientOperationTimeout)
+}
+
+// RefundReachUntil records one v3 refund reach bounded only by the caller's
+// context. The refund use case already hands over a context detached from HTTP
+// request cancellation but still canceled by the application lifetime and
+// bounded by the shared hard deadline, so this call must not detach it again:
+// a second WithoutCancel would drop the lifecycle cancellation. No default
+// client operation limit is added; the caller's absolute deadline is the bound.
+func (c *Client) RefundReachUntil(ctx context.Context, point Point, refundID string) error {
+	if ctx == nil {
+		return ErrControlFault
+	}
+	return c.refundReach(ctx, point, refundID, 0)
+}
+
+func (c *Client) refundReach(ctx context.Context, point Point, refundID string, limit time.Duration) error {
+	if c == nil || !c.valid || c.version != Version3 {
+		if c != nil {
+			c.latchFault()
+		}
+		return ErrControlFault
+	}
+	op, err := c.startOperation(ctx, func() bool {
+		return c.version == Version3 && validRefundPoint(point) && validUUIDv4(refundID)
+	})
+	if err != nil {
+		return err
+	}
+	failed := true
+	defer func() {
+		c.finishOperation(failed)
+	}()
+
+	opCtx, cancel, ok := newClientOperationContextWithLimit(ctx, limit)
+	if !ok {
+		return ErrControlFault
+	}
+	defer cancel()
+
+	frame := Frame{
+		Version:    c.version,
+		Type:       TypeReach,
+		RunID:      c.session.RunID,
+		Epoch:      c.session.Epoch,
+		Generation: c.session.Generation,
+		Seq:        op.seq,
+		EventID:    op.eventID,
+		Point:      point,
+		OrderID:    refundID,
+	}
+	ack, err := exchangeFrame(opCtx, c.session.Socket, frame, validateClientAck, c.trackConn, c.untrackConn)
+	if err != nil {
+		return ErrControlFault
+	}
+	switch ack.Action {
+	case ActionContinue:
+		failed = false
+		return nil
+	case ActionRollbackHidden:
+		failed = false
+		return ErrRollbackHidden
+	case ActionReplyHidden:
+		failed = false
+		return ErrReplyHidden
+	default:
+		return ErrControlFault
+	}
 }
 
 // PaymentCall is the private, single-use association between one payment entry
@@ -339,7 +545,7 @@ func Dial(ctx context.Context, session Session) (*Client, error) {
 	if version == 0 {
 		version = Version
 	}
-	if version != Version && version != Version2 {
+	if version != Version && version != Version2 && version != Version3 {
 		return nil, ErrControlFault
 	}
 	if session.Socket == "" || !validLowerHex32(session.RunID) ||
@@ -362,6 +568,9 @@ func Dial(ctx context.Context, session Session) (*Client, error) {
 	}
 	if version == Version2 {
 		begin.Capability = CapabilityQueryControl
+	}
+	if version == Version3 {
+		begin.Capability = CapabilityRefundControl
 	}
 
 	opCtx, cancel, ok := newClientOperationContext(ctx)
@@ -698,12 +907,25 @@ func newClientBeginID() (string, error) {
 }
 
 func newClientOperationContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	return newClientOperationContextWithLimit(ctx, clientOperationTimeout)
+}
+
+// newClientOperationContextWithLimit applies the shorter of limit and the
+// caller deadline. A zero limit means the caller deadline is the only bound;
+// a caller without a deadline still gets the fixed client operation limit.
+func newClientOperationContextWithLimit(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc, bool) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, nil, false
 	}
-	deadline := time.Now().Add(clientOperationTimeout)
-	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+	var deadline time.Time
+	if limit > 0 {
+		deadline = time.Now().Add(limit)
+	}
+	if callerDeadline, ok := ctx.Deadline(); ok && (deadline.IsZero() || callerDeadline.Before(deadline)) {
 		deadline = callerDeadline
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(clientOperationTimeout)
 	}
 	opCtx, cancel := context.WithDeadline(ctx, deadline)
 	return opCtx, cancel, true
@@ -822,9 +1044,12 @@ func validateClientAck(request, ack Frame) error {
 	}
 	switch request.Type {
 	case TypeBegin:
-		if request.Version == Version2 {
-			if request.Capability != CapabilityQueryControl ||
-				ack.Capability != CapabilityQueryControl {
+		if request.Version >= Version2 {
+			expected := CapabilityQueryControl
+			if request.Version == Version3 {
+				expected = CapabilityRefundControl
+			}
+			if request.Capability != expected || ack.Capability != expected {
 				return errClientKnown
 			}
 		} else if ack.Capability != "" {
@@ -835,12 +1060,28 @@ func validateClientAck(request, ack Frame) error {
 			return errClientKnown
 		}
 		if ack.Directive != nil {
-			if request.Kind != KindPayment || !validDirective(*ack.Directive) {
+			if !validAckDirective(*ack.Directive) {
+				return errClientKnown
+			}
+			switch request.Kind {
+			case KindPayment:
+				if !validDirective(*ack.Directive) {
+					return errClientKnown
+				}
+			case KindRefundInitiation:
+				if request.Version != Version3 {
+					return errClientKnown
+				}
+			case KindRefundVerification:
+				if request.Version != Version3 || !validEvidenceDirective(*ack.Directive) {
+					return errClientKnown
+				}
+			default:
 				return errClientKnown
 			}
 		}
 		if ack.QueryDirective != nil {
-			if request.Version != Version2 || request.Kind != KindQuery ||
+			if request.Version < Version2 || request.Kind != KindQuery ||
 				!validQueryScenario(*ack.QueryDirective) {
 				return errClientKnown
 			}
@@ -849,16 +1090,28 @@ func validateClientAck(request, ack Frame) error {
 			return errClientKnown
 		}
 	case TypeReach:
-		if ack.Seq != request.Seq || !validAction(ack.Action) {
+		if ack.Seq != request.Seq || !validActionForVersion(request.Version, ack.Action) {
 			return errClientKnown
 		}
 		if request.Point == PointQueryApplied {
-			if request.Version != Version2 || ack.Action != ActionContinue ||
+			if request.Version < Version2 || ack.Action != ActionContinue ||
 				request.QueryCallSeq == nil || request.QueryOutcome == nil {
 				return errClientKnown
 			}
-		} else if ack.Action == ActionReplyHidden && !validPostcommitPoint(request.Point) {
-			return errClientKnown
+		} else {
+			switch ack.Action {
+			case ActionRollbackHidden:
+				if request.Version != Version3 || !refundPreCommitPoint(request.Point) {
+					return errClientKnown
+				}
+			case ActionReplyHidden:
+				if request.Version == Version3 && refundPreCommitPoint(request.Point) {
+					return errClientKnown
+				}
+				if !validPostcommitPoint(request.Point) {
+					return errClientKnown
+				}
+			}
 		}
 	case TypeSeal:
 		if request.ExpectedLastSeq == nil || ack.ExpectedLastSeq == nil ||
@@ -873,7 +1126,8 @@ func validateClientAck(request, ack Frame) error {
 
 func validPostcommitPoint(point Point) bool {
 	switch point {
-	case PointRegistered, PointMockCommitted, PointResultCommitted:
+	case PointRegistered, PointMockCommitted, PointResultCommitted,
+		PointRefundRegistered, PointRefundMockCommitted, PointRefundConfirmed:
 		return true
 	default:
 		return false

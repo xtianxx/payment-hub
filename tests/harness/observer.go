@@ -30,13 +30,15 @@ type ObserverConfig struct {
 	Epoch          string
 	BarrierTimeout time.Duration
 	// Version is the explicit protocol opt-in. Zero keeps the legacy v1
-	// boundary; v2 enables query-control.
+	// boundary; v2 enables query-control; v3 enables refund-control.
 	Version int
 }
 
 type Counts struct {
-	Payment uint64
-	Query   uint64
+	Payment            uint64
+	Query              uint64
+	RefundInitiation   uint64
+	RefundVerification uint64
 }
 
 // ObserverFinalSnapshot is the immutable final observation produced once a
@@ -69,6 +71,7 @@ type observerEvent struct {
 	barrier             *Barrier
 	paymentHold         *PaymentHold
 	queryHold           *QueryHold
+	refundHold          *RefundHold
 	paymentCallSeq      *uint64
 	appliedResult       *testcontrol.Directive
 	queryCallSeq        *uint64
@@ -118,17 +121,19 @@ type Observer struct {
 	connDone  map[net.Conn]chan struct{}
 	// testBarrierBind is a nil-default, package-private determinism seam. It is
 	// set under mu before traffic and invoked after the bind decision.
-	testBarrierBind func(*Barrier, net.Conn, bool)
-	generations     map[uint64]*observerGeneration
-	beginIDs        map[string]uint64
-	barriers        map[observerBarrierKey]*Barrier
-	nextBarriers    map[observerNextBarrierKey]*Barrier
-	paymentHolds    map[uint64]*PaymentHold
-	queryHolds      map[uint64]*QueryHold
-	expectedTerm    map[net.Conn]bool
-	records         int
-	counts          Counts
-	uncertain       bool
+	testBarrierBind   func(*Barrier, net.Conn, bool)
+	generations       map[uint64]*observerGeneration
+	beginIDs          map[string]uint64
+	barriers          map[observerBarrierKey]*Barrier
+	nextBarriers      map[observerNextBarrierKey]*Barrier
+	paymentHolds      map[uint64]*PaymentHold
+	queryHolds        map[uint64]*QueryHold
+	refundHolds       map[uint64]*RefundHold
+	verificationHolds map[uint64]*RefundHold
+	expectedTerm      map[net.Conn]bool
+	records           int
+	counts            Counts
+	uncertain         bool
 
 	finalSnapshot ObserverFinalSnapshot
 	finalReady    bool
@@ -213,7 +218,7 @@ const (
 func (o *Observer) HoldQueryEntry(generation uint64) (*QueryHold, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.version != testcontrol.Version2 {
+	if o.version < testcontrol.Version2 {
 		return nil, testcontrol.ErrProtocol
 	}
 	if o.closing {
@@ -542,7 +547,7 @@ func (h *PaymentHold) Release(directive testcontrol.Directive) error {
 	if h == nil || h.observer == nil {
 		return testcontrol.ErrControlFault
 	}
-	if !observerValidDirective(directive) {
+	if !observerValidPaymentDirective(directive) {
 		return testcontrol.ErrProtocol
 	}
 	o := h.observer
@@ -614,6 +619,256 @@ func (h *PaymentHold) cancelLocked() {
 	close(h.cancelCh)
 }
 
+// RefundBinding is the immutable refund initiation identity captured when an
+// armed RefundHold binds to the generation's refund initiation call. RefundID
+// is the Hub refund UUID carried in the existing order_id field.
+type RefundBinding struct {
+	RunID      string
+	Epoch      string
+	Generation uint64
+	CallSeq    uint64
+	EventID    string
+	RefundID   string
+}
+
+// RefundHold is a one-per-generation fixture for blocking the next refund
+// initiation and selecting an explicit per-call result directive.
+type RefundHold struct {
+	observer *Observer
+	gen      uint64
+	kind     testcontrol.Kind
+	deadline time.Time
+
+	arrivedCh chan struct{}
+	releaseCh chan struct{}
+	cancelCh  chan struct{}
+
+	status    refundHoldStatus
+	binding   RefundBinding
+	directive testcontrol.Directive
+	event     *observerEvent
+	call      testcontrol.Frame
+	ack       testcontrol.Frame
+	canceled  bool
+}
+
+type refundHoldStatus int
+
+const (
+	refundHoldArmed refundHoldStatus = iota
+	refundHoldBound
+	refundHoldReleased
+)
+
+// HoldRefundInitiation arms a fixture for the next refund initiation on one
+// expected or open v3 generation. Only one hold may be outstanding at a time;
+// after it is released, the same generation may arm the next per-call hold.
+func (o *Observer) HoldRefundInitiation(generation uint64) (*RefundHold, error) {
+	return o.holdRefundCall(generation, testcontrol.KindRefundInitiation)
+}
+
+// HoldRefundVerification arms the same one-shot fixture for the next read-only
+// refund verification call. It never selects a refund effect and never inserts
+// a Mock row.
+func (o *Observer) HoldRefundVerification(generation uint64) (*RefundHold, error) {
+	return o.holdRefundCall(generation, testcontrol.KindRefundVerification)
+}
+
+func (o *Observer) holdRefundCall(generation uint64, kind testcontrol.Kind) (*RefundHold, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.version != testcontrol.Version3 {
+		return nil, testcontrol.ErrProtocol
+	}
+	if o.closing {
+		return nil, testcontrol.ErrControlFault
+	}
+	if o.uncertain {
+		return nil, testcontrol.ErrUncertain
+	}
+	state, ok := o.generations[generation]
+	if !ok || state.status == observerGenerationSealed || state.status == observerGenerationTruncated {
+		return nil, testcontrol.ErrProtocol
+	}
+	holds := o.refundHolds
+	if kind == testcontrol.KindRefundVerification {
+		holds = o.verificationHolds
+	}
+	if existing, exists := holds[generation]; exists {
+		if existing.canceled {
+			return nil, testcontrol.ErrUncertain
+		}
+		if existing.status != refundHoldReleased {
+			return nil, testcontrol.ErrProtocol
+		}
+	}
+	hold := &RefundHold{
+		observer:  o,
+		gen:       generation,
+		kind:      kind,
+		deadline:  time.Now().Add(observerPaymentHoldTimeout),
+		arrivedCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+		cancelCh:  make(chan struct{}),
+	}
+	holds[generation] = hold
+	return hold, nil
+}
+
+// Wait waits for the generation's refund initiation call to bind this hold.
+func (h *RefundHold) Wait(ctx context.Context) (RefundBinding, error) {
+	if h == nil || h.observer == nil {
+		return RefundBinding{}, testcontrol.ErrControlFault
+	}
+	o := h.observer
+	if ctx == nil || ctx.Err() != nil {
+		o.mu.Lock()
+		o.latchFaultLocked()
+		o.mu.Unlock()
+		return RefundBinding{}, testcontrol.ErrControlFault
+	}
+
+	o.mu.Lock()
+	if h.canceled {
+		o.mu.Unlock()
+		return RefundBinding{}, testcontrol.ErrUncertain
+	}
+	if h.status != refundHoldArmed {
+		binding := h.binding
+		o.mu.Unlock()
+		return binding, nil
+	}
+	deadline := h.deadline
+	o.mu.Unlock()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-h.arrivedCh:
+		o.mu.Lock()
+		if h.canceled {
+			o.mu.Unlock()
+			return RefundBinding{}, testcontrol.ErrUncertain
+		}
+		if ctx.Err() != nil {
+			o.latchFaultLocked()
+			o.mu.Unlock()
+			return RefundBinding{}, testcontrol.ErrControlFault
+		}
+		binding := h.binding
+		o.mu.Unlock()
+		return binding, nil
+	case <-h.cancelCh:
+		return RefundBinding{}, testcontrol.ErrUncertain
+	case <-ctx.Done():
+		o.mu.Lock()
+		canceled := h.canceled
+		if !canceled {
+			o.latchFaultLocked()
+		}
+		o.mu.Unlock()
+		if canceled {
+			return RefundBinding{}, testcontrol.ErrUncertain
+		}
+		return RefundBinding{}, testcontrol.ErrControlFault
+	case <-timer.C:
+		o.mu.Lock()
+		if h.canceled {
+			o.mu.Unlock()
+			return RefundBinding{}, testcontrol.ErrUncertain
+		}
+		if h.status != refundHoldArmed {
+			binding := h.binding
+			o.mu.Unlock()
+			return binding, nil
+		}
+		o.latchFaultLocked()
+		o.mu.Unlock()
+		return RefundBinding{}, testcontrol.ErrUncertain
+	case <-o.ctx.Done():
+		return RefundBinding{}, testcontrol.ErrUncertain
+	}
+}
+
+// Release selects the explicit result directive for the bound refund
+// initiation. FAILED is a normal per-call decision, not an infrastructure
+// fault.
+func (h *RefundHold) Release(directive testcontrol.Directive) error {
+	if h == nil || h.observer == nil {
+		return testcontrol.ErrControlFault
+	}
+	if !observerValidDirective(directive) {
+		return testcontrol.ErrProtocol
+	}
+	o := h.observer
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if h.canceled {
+		return testcontrol.ErrUncertain
+	}
+	if h.status != refundHoldBound || h.event == nil {
+		return testcontrol.ErrProtocol
+	}
+	if !time.Now().Before(h.deadline) {
+		o.latchFaultLocked()
+		return testcontrol.ErrUncertain
+	}
+	h.directive = directive
+	h.status = refundHoldReleased
+	ack := observerAckCall(h.call)
+	value := directive
+	ack.Directive = &value
+	h.event.ack = ack
+	h.ack = ack
+	close(h.releaseCh)
+	return nil
+}
+
+func (o *Observer) waitRefundHold(hold *RefundHold) testcontrol.Frame {
+	if hold == nil {
+		return observerFault(testcontrol.FaultProtocol)
+	}
+	timer := time.NewTimer(time.Until(hold.deadline))
+	defer timer.Stop()
+	select {
+	case <-hold.releaseCh:
+		o.mu.Lock()
+		if hold.canceled {
+			o.mu.Unlock()
+			return observerFault(testcontrol.FaultClosed)
+		}
+		ack := hold.ack
+		o.mu.Unlock()
+		return ack
+	case <-hold.cancelCh:
+		return observerFault(testcontrol.FaultClosed)
+	case <-timer.C:
+		o.mu.Lock()
+		if hold.canceled {
+			o.mu.Unlock()
+			return observerFault(testcontrol.FaultClosed)
+		}
+		if hold.status == refundHoldReleased {
+			ack := hold.ack
+			o.mu.Unlock()
+			return ack
+		}
+		o.latchFaultLocked()
+		o.mu.Unlock()
+		return observerFault(testcontrol.FaultTimeout)
+	case <-o.ctx.Done():
+		return observerFault(testcontrol.FaultClosed)
+	}
+}
+
+func (h *RefundHold) cancelLocked() {
+	if h.canceled {
+		return
+	}
+	h.canceled = true
+	close(h.cancelCh)
+}
+
 func StartObserver(ctx context.Context, cfg ObserverConfig) (*Observer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, testcontrol.ErrControlFault
@@ -635,7 +890,7 @@ func StartObserver(ctx context.Context, cfg ObserverConfig) (*Observer, error) {
 	if version == 0 {
 		version = testcontrol.Version
 	}
-	if version != testcontrol.Version && version != testcontrol.Version2 {
+	if version != testcontrol.Version && version != testcontrol.Version2 && version != testcontrol.Version3 {
 		return nil, testcontrol.ErrControlFault
 	}
 	cfg.Version = version
@@ -682,23 +937,25 @@ func StartObserver(ctx context.Context, cfg ObserverConfig) (*Observer, error) {
 
 	observerCtx, cancel := context.WithCancel(context.Background())
 	observer := &Observer{
-		cfg:            cfg,
-		version:        version,
-		barrierTimeout: barrierTimeout,
-		listener:       listener,
-		socketPath:     cfg.Socket,
-		socketInfo:     socketInfo,
-		ctx:            observerCtx,
-		cancel:         cancel,
-		conns:          make(map[net.Conn]bool),
-		connDone:       make(map[net.Conn]chan struct{}),
-		generations:    make(map[uint64]*observerGeneration),
-		beginIDs:       make(map[string]uint64),
-		barriers:       make(map[observerBarrierKey]*Barrier),
-		nextBarriers:   make(map[observerNextBarrierKey]*Barrier),
-		paymentHolds:   make(map[uint64]*PaymentHold),
-		queryHolds:     make(map[uint64]*QueryHold),
-		expectedTerm:   make(map[net.Conn]bool),
+		cfg:               cfg,
+		version:           version,
+		barrierTimeout:    barrierTimeout,
+		listener:          listener,
+		socketPath:        cfg.Socket,
+		socketInfo:        socketInfo,
+		ctx:               observerCtx,
+		cancel:            cancel,
+		conns:             make(map[net.Conn]bool),
+		connDone:          make(map[net.Conn]chan struct{}),
+		generations:       make(map[uint64]*observerGeneration),
+		beginIDs:          make(map[string]uint64),
+		barriers:          make(map[observerBarrierKey]*Barrier),
+		nextBarriers:      make(map[observerNextBarrierKey]*Barrier),
+		paymentHolds:      make(map[uint64]*PaymentHold),
+		queryHolds:        make(map[uint64]*QueryHold),
+		refundHolds:       make(map[uint64]*RefundHold),
+		verificationHolds: make(map[uint64]*RefundHold),
+		expectedTerm:      make(map[net.Conn]bool),
 	}
 	observer.wg.Add(1)
 	go observer.acceptLoop()
@@ -789,7 +1046,7 @@ func (o *Observer) handleConnection(conn *net.UnixConn) {
 		return
 	}
 
-	response, waitBarrier, waitHold, waitQuery := o.processFrame(frame, conn)
+	response, waitBarrier, waitHold, waitQuery, waitRefund := o.processFrame(frame, conn)
 	if waitBarrier != nil {
 		if !o.bindBarrierConn(waitBarrier, conn) {
 			response = observerFault(testcontrol.FaultProtocol)
@@ -802,6 +1059,9 @@ func (o *Observer) handleConnection(conn *net.UnixConn) {
 	}
 	if waitQuery != nil {
 		response = o.waitQueryHold(waitQuery)
+	}
+	if waitRefund != nil {
+		response = o.waitRefundHold(waitRefund)
 	}
 	o.writeResponse(conn, response)
 	o.markConnectionComplete(conn)
@@ -870,45 +1130,45 @@ func (o *Observer) connectionFailure(conn net.Conn) {
 	o.latchFault()
 }
 
-func (o *Observer) processFrame(frame testcontrol.Frame, conn net.Conn) (testcontrol.Frame, *Barrier, *PaymentHold, *QueryHold) {
+func (o *Observer) processFrame(frame testcontrol.Frame, conn net.Conn) (testcontrol.Frame, *Barrier, *PaymentHold, *QueryHold, *RefundHold) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if o.closing {
-		return observerFault(testcontrol.FaultClosed), nil, nil, nil
+		return observerFault(testcontrol.FaultClosed), nil, nil, nil, nil
 	}
 	if o.uncertain {
-		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil, nil
 	}
 	if frame.Version != o.version {
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil, nil
 	}
 	switch frame.Type {
 	case testcontrol.TypeFault, testcontrol.TypeAck:
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil, nil
 	}
 	if frame.RunID != o.cfg.RunID || frame.Epoch != o.cfg.Epoch {
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil, nil
 	}
 
 	switch frame.Type {
 	case testcontrol.TypeBegin:
 		response, barrier := o.processBeginLocked(frame)
-		return response, barrier, nil, nil
+		return response, barrier, nil, nil, nil
 	case testcontrol.TypeCall:
-		response, hold, queryHold := o.processCallLocked(frame, conn)
-		return response, nil, hold, queryHold
+		response, hold, queryHold, refundHold := o.processCallLocked(frame, conn)
+		return response, nil, hold, queryHold, refundHold
 	case testcontrol.TypeReach:
 		response, barrier := o.processReachLocked(frame, conn)
-		return response, barrier, nil, nil
+		return response, barrier, nil, nil, nil
 	case testcontrol.TypeSeal:
-		return o.processSealLocked(frame), nil, nil, nil
+		return o.processSealLocked(frame), nil, nil, nil, nil
 	default:
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil, nil
 	}
 }
 
@@ -940,47 +1200,59 @@ func (o *Observer) processBeginLocked(frame testcontrol.Frame) (testcontrol.Fram
 	}
 }
 
-func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (testcontrol.Frame, *PaymentHold, *QueryHold) {
+func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (testcontrol.Frame, *PaymentHold, *QueryHold, *RefundHold) {
 	state, ok := o.generations[frame.Generation]
 	if !ok || state.status != observerGenerationOpen || !observerEventIDBelongsTo(frame.EventID, state.beginID) {
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
 	}
 	if event, exists := state.events[frame.Seq]; exists {
 		if event.typ != testcontrol.TypeCall || event.kind != frame.Kind ||
 			event.orderID != frame.OrderID || event.eventID != frame.EventID {
 			o.latchFaultLocked()
-			return observerFault(testcontrol.FaultProtocol), nil, nil
+			return observerFault(testcontrol.FaultProtocol), nil, nil, nil
 		}
 		if event.paymentHold != nil {
 			hold := event.paymentHold
 			if hold.canceled {
-				return observerFault(testcontrol.FaultClosed), nil, nil
+				return observerFault(testcontrol.FaultClosed), nil, nil, nil
 			}
 			switch hold.status {
 			case paymentHoldBound:
-				return testcontrol.Frame{}, hold, nil
+				return testcontrol.Frame{}, hold, nil, nil
 			case paymentHoldReleased, paymentHoldConsumed:
-				return event.ack, nil, nil
+				return event.ack, nil, nil, nil
 			}
 		}
 		if event.queryHold != nil {
 			hold := event.queryHold
 			if hold.canceled {
-				return observerFault(testcontrol.FaultClosed), nil, nil
+				return observerFault(testcontrol.FaultClosed), nil, nil, nil
 			}
 			switch hold.status {
 			case queryHoldBound:
-				return testcontrol.Frame{}, nil, hold
+				return testcontrol.Frame{}, nil, hold, nil
 			case queryHoldReleased, queryHoldConsumed:
-				return event.ack, nil, nil
+				return event.ack, nil, nil, nil
 			}
 		}
-		return event.ack, nil, nil
+		if event.refundHold != nil {
+			hold := event.refundHold
+			if hold.canceled {
+				return observerFault(testcontrol.FaultClosed), nil, nil, nil
+			}
+			switch hold.status {
+			case refundHoldBound:
+				return testcontrol.Frame{}, nil, nil, hold
+			case refundHoldReleased:
+				return event.ack, nil, nil, nil
+			}
+		}
+		return event.ack, nil, nil, nil
 	}
 	if o.records >= testcontrol.MaxRecords {
 		o.latchFaultLocked()
-		return observerFault(testcontrol.FaultProtocol), nil, nil
+		return observerFault(testcontrol.FaultProtocol), nil, nil, nil
 	}
 	event := &observerEvent{
 		typ:     testcontrol.TypeCall,
@@ -999,6 +1271,12 @@ func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (te
 	case testcontrol.KindQuery:
 		state.counts.Query++
 		o.counts.Query++
+	case testcontrol.KindRefundInitiation:
+		state.counts.RefundInitiation++
+		o.counts.RefundInitiation++
+	case testcontrol.KindRefundVerification:
+		state.counts.RefundVerification++
+		o.counts.RefundVerification++
 	}
 	if frame.Kind == testcontrol.KindPayment {
 		if hold, exists := o.paymentHolds[frame.Generation]; exists {
@@ -1007,11 +1285,11 @@ func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (te
 				// fixture uncertain; a control rejection must not stand in for
 				// business duplicate prevention.
 				o.latchFaultLocked()
-				return observerFault(testcontrol.FaultProtocol), nil, nil
+				return observerFault(testcontrol.FaultProtocol), nil, nil, nil
 			}
 			if !time.Now().Before(hold.deadline) {
 				o.latchFaultLocked()
-				return observerFault(testcontrol.FaultTimeout), nil, nil
+				return observerFault(testcontrol.FaultTimeout), nil, nil, nil
 			}
 			hold.status = paymentHoldBound
 			hold.binding = PaymentBinding{
@@ -1026,7 +1304,7 @@ func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (te
 			hold.call = frame
 			event.paymentHold = hold
 			close(hold.arrivedCh)
-			return testcontrol.Frame{}, hold, nil
+			return testcontrol.Frame{}, hold, nil, nil
 		}
 	}
 	if frame.Kind == testcontrol.KindQuery {
@@ -1034,7 +1312,7 @@ func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (te
 			hold.status == queryHoldArmed {
 			if !time.Now().Before(hold.deadline) {
 				o.latchFaultLocked()
-				return observerFault(testcontrol.FaultTimeout), nil, nil
+				return observerFault(testcontrol.FaultTimeout), nil, nil, nil
 			}
 			hold.status = queryHoldBound
 			hold.binding = QueryBinding{
@@ -1049,10 +1327,48 @@ func (o *Observer) processCallLocked(frame testcontrol.Frame, conn net.Conn) (te
 			hold.call = frame
 			event.queryHold = hold
 			close(hold.arrivedCh)
-			return testcontrol.Frame{}, nil, hold
+			return testcontrol.Frame{}, nil, hold, nil
 		}
 	}
-	return event.ack, nil, nil
+	var refundHolds map[uint64]*RefundHold
+	switch frame.Kind {
+	case testcontrol.KindRefundInitiation:
+		refundHolds = o.refundHolds
+	case testcontrol.KindRefundVerification:
+		refundHolds = o.verificationHolds
+	}
+	if refundHolds != nil {
+		if hold, exists := refundHolds[frame.Generation]; exists {
+			if hold.canceled || hold.kind != frame.Kind {
+				return observerFault(testcontrol.FaultClosed), nil, nil, nil
+			}
+			// A hold binds only the next independent refund call. Once bound or
+			// released, every other new call is an ordinary observation and
+			// must receive its normal default ACK; it is never suppressed by
+			// the control fixture.
+			if hold.status == refundHoldArmed {
+				if !time.Now().Before(hold.deadline) {
+					o.latchFaultLocked()
+					return observerFault(testcontrol.FaultTimeout), nil, nil, nil
+				}
+				hold.status = refundHoldBound
+				hold.binding = RefundBinding{
+					RunID:      o.cfg.RunID,
+					Epoch:      o.cfg.Epoch,
+					Generation: frame.Generation,
+					CallSeq:    frame.Seq,
+					EventID:    frame.EventID,
+					RefundID:   frame.OrderID,
+				}
+				hold.event = event
+				hold.call = frame
+				event.refundHold = hold
+				close(hold.arrivedCh)
+				return testcontrol.Frame{}, nil, nil, hold
+			}
+		}
+	}
+	return event.ack, nil, nil, nil
 }
 
 func (o *Observer) processReachLocked(frame testcontrol.Frame, conn net.Conn) (testcontrol.Frame, *Barrier) {
@@ -1277,6 +1593,22 @@ func observerDirectivePtrEqual(a, b *testcontrol.Directive) bool {
 }
 
 func observerValidDirective(value testcontrol.Directive) bool {
+	switch value {
+	case testcontrol.DirectiveSucceeded, testcontrol.DirectiveFailed,
+		testcontrol.DirectiveUnsealedFailed,
+		testcontrol.DirectiveMissingRefundID, testcontrol.DirectiveMismatchRefundID,
+		testcontrol.DirectiveMissingPaymentID, testcontrol.DirectiveMismatchPaymentID,
+		testcontrol.DirectiveMissingAmount, testcontrol.DirectiveMismatchAmount,
+		testcontrol.DirectiveMissingCurrency, testcontrol.DirectiveMismatchCurrency,
+		testcontrol.DirectiveNonTerminalResult, testcontrol.DirectiveMissingMockFact,
+		testcontrol.DirectiveIndeterminateMock:
+		return true
+	default:
+		return false
+	}
+}
+
+func observerValidPaymentDirective(value testcontrol.Directive) bool {
 	return value == testcontrol.DirectiveSucceeded || value == testcontrol.DirectiveFailed
 }
 
@@ -1336,7 +1668,17 @@ func (o *Observer) sealLocked(generation, expected uint64) (testcontrol.Receipt,
 			return testcontrol.Receipt{}, testcontrol.ErrControlFault
 		}
 	}
-	if o.version == testcontrol.Version2 {
+	for _, holds := range []map[uint64]*RefundHold{o.refundHolds, o.verificationHolds} {
+		for holdGen, hold := range holds {
+			if holdGen != generation {
+				continue
+			}
+			if hold.canceled || hold.status != refundHoldReleased {
+				return testcontrol.Receipt{}, testcontrol.ErrControlFault
+			}
+		}
+	}
+	if o.version >= testcontrol.Version2 {
 		for _, event := range state.events {
 			if event.typ == testcontrol.TypeCall && event.kind == testcontrol.KindQuery && !event.queryApplied {
 				return testcontrol.Receipt{}, testcontrol.ErrControlFault
@@ -1455,8 +1797,10 @@ func (o *Observer) Expect(generation uint64) error {
 }
 
 // ArmNextCommittedPoint arms exactly the next real Reach for one generation
-// and one allowed committed point. It does not accept an order ID, event ID, or
-// any caller-supplied identity; the first validated server frame binds them.
+// and one allowed held point. It does not accept an order ID, event ID, or any
+// caller-supplied identity; the first validated server frame binds them. For
+// v3 refund points the bound OrderID is the actual Hub refund UUID. A wildcard
+// binds once and never blocks other points or calls in the same generation.
 func (o *Observer) ArmNextCommittedPoint(generation uint64, point testcontrol.Point) (*Barrier, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1466,7 +1810,8 @@ func (o *Observer) ArmNextCommittedPoint(generation uint64, point testcontrol.Po
 	if o.uncertain {
 		return nil, testcontrol.ErrUncertain
 	}
-	if point != testcontrol.PointRegistered && point != testcontrol.PointMockCommitted {
+	if !observerValidNextPoint(point) ||
+		(observerValidRefundPoint(point) && o.version != testcontrol.Version3) {
 		return nil, testcontrol.ErrProtocol
 	}
 	state, ok := o.generations[generation]
@@ -1529,7 +1874,9 @@ func (o *Observer) Arm(generation uint64, point testcontrol.Point, orderID strin
 	if o.uncertain {
 		return nil, testcontrol.ErrUncertain
 	}
-	if !observerValidPoint(point) || !observerValidUUIDv4(orderID) {
+	if !observerValidPoint(point) ||
+		(observerValidRefundPoint(point) && o.version != testcontrol.Version3) ||
+		!observerValidUUIDv4(orderID) {
 		return nil, testcontrol.ErrProtocol
 	}
 	state, ok := o.generations[generation]
@@ -1602,10 +1949,17 @@ func (b *Barrier) Wait(ctx context.Context) (testcontrol.Receipt, error) {
 }
 
 func (b *Barrier) Release(action testcontrol.Action) error {
-	if action != testcontrol.ActionContinue && action != testcontrol.ActionReplyHidden {
-		return testcontrol.ErrProtocol
-	}
-	if action == testcontrol.ActionReplyHidden && b.point == testcontrol.PointSavingResult {
+	switch action {
+	case testcontrol.ActionContinue:
+	case testcontrol.ActionReplyHidden:
+		if b.point == testcontrol.PointSavingResult || observerRefundPreCommitPoint(b.point) {
+			return testcontrol.ErrProtocol
+		}
+	case testcontrol.ActionRollbackHidden:
+		if !observerRefundPreCommitPoint(b.point) {
+			return testcontrol.ErrProtocol
+		}
+	default:
 		return testcontrol.ErrProtocol
 	}
 	o := b.observer
@@ -1688,7 +2042,7 @@ func (o *Observer) QueryApplications(generation uint64) (QueryApplicationSnapsho
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.version != testcontrol.Version2 {
+	if o.version < testcontrol.Version2 {
 		return QueryApplicationSnapshot{}, false
 	}
 	state, ok := o.generations[generation]
@@ -1833,6 +2187,14 @@ func (o *Observer) close(ctx context.Context) error {
 		}
 		hold.cancelLocked()
 	}
+	for _, holds := range []map[uint64]*RefundHold{o.refundHolds, o.verificationHolds} {
+		for _, hold := range holds {
+			if hold.status != refundHoldReleased {
+				incomplete = true
+			}
+			hold.cancelLocked()
+		}
+	}
 	if incomplete {
 		o.uncertain = true
 	}
@@ -1946,6 +2308,12 @@ func (o *Observer) latchFaultLocked() {
 	for _, hold := range o.queryHolds {
 		hold.cancelLocked()
 	}
+	for _, hold := range o.refundHolds {
+		hold.cancelLocked()
+	}
+	for _, hold := range o.verificationHolds {
+		hold.cancelLocked()
+	}
 }
 
 func observerReceipt(cfg ObserverConfig, generation, lastSeq uint64) testcontrol.Receipt {
@@ -1969,6 +2337,9 @@ func observerAckBegin(req testcontrol.Frame) testcontrol.Frame {
 	}
 	if req.Version == testcontrol.Version2 {
 		frame.Capability = testcontrol.CapabilityQueryControl
+	}
+	if req.Version == testcontrol.Version3 {
+		frame.Capability = testcontrol.CapabilityRefundControl
 	}
 	return frame
 }
@@ -2036,11 +2407,43 @@ func observerEventIDBelongsTo(eventID, beginID string) bool {
 func observerValidPoint(value testcontrol.Point) bool {
 	switch value {
 	case testcontrol.PointRegistered, testcontrol.PointMockCommitted,
-		testcontrol.PointSavingResult, testcontrol.PointResultCommitted:
+		testcontrol.PointSavingResult, testcontrol.PointResultCommitted,
+		testcontrol.PointQueryApplied,
+		testcontrol.PointRefundRegistering, testcontrol.PointRefundRegistered,
+		testcontrol.PointRefundMockSaving, testcontrol.PointRefundMockCommitted,
+		testcontrol.PointRefundVerifying,
+		testcontrol.PointRefundConfirming, testcontrol.PointRefundConfirmed:
 		return true
 	default:
 		return false
 	}
+}
+
+func observerValidRefundPoint(value testcontrol.Point) bool {
+	switch value {
+	case testcontrol.PointRefundRegistering, testcontrol.PointRefundRegistered,
+		testcontrol.PointRefundMockSaving, testcontrol.PointRefundMockCommitted,
+		testcontrol.PointRefundVerifying,
+		testcontrol.PointRefundConfirming, testcontrol.PointRefundConfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+func observerRefundPreCommitPoint(value testcontrol.Point) bool {
+	switch value {
+	case testcontrol.PointRefundRegistering, testcontrol.PointRefundMockSaving,
+		testcontrol.PointRefundConfirming:
+		return true
+	default:
+		return false
+	}
+}
+
+func observerValidNextPoint(value testcontrol.Point) bool {
+	return value == testcontrol.PointRegistered || value == testcontrol.PointMockCommitted ||
+		observerValidRefundPoint(value)
 }
 
 func observerValidLowerHex32(value string) bool {
