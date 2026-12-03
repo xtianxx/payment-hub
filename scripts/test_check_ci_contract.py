@@ -3764,7 +3764,7 @@ class ManifestContractTests(unittest.TestCase):
 class BindingContractTests(unittest.TestCase):
     def test_real_binding_inventory_passes(self):
         self.assertEqual(MOD.check_binding_inventory(), [])
-        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 36)
+        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 43)
         self.assertEqual(
             tuple(CI_MOD.DB_REQUIRED_TEST_KEYS),
             tuple(DB_MOD.REQUIRED_TEST_PACKAGES),
@@ -3789,12 +3789,19 @@ class BindingContractTests(unittest.TestCase):
                 "TestPaymentNotificationIsolation",
                 "TestNotificationRegisteredCrashIntegration",
                 "TestNotificationCrossOrderDeliveryIntegration",
+                "TestRefundSchema",
+                "TestRefundBasic",
+                "TestRefundConcurrency",
+                "TestRefundMockTerminalEvidence",
+                "TestRefundRecovery",
+                "TestRefundLateRequest",
+                "TestRefundMigrationRecovery",
             ),
         )
         self.assertIn("TestCrossEntrySecurity", CI_MOD.DB_REQUIRED_TEST_KEYS)
         self.assertEqual(
             CI_MOD.DB_REQUIRED_TEST_KEYS[-1],
-            "TestNotificationCrossOrderDeliveryIntegration",
+            "TestRefundMigrationRecovery",
         )
         self.assertEqual(
             DB_MOD.REQUIRED_TEST_PACKAGES["TestHTTPDemo"],
@@ -3833,6 +3840,16 @@ class BindingContractTests(unittest.TestCase):
                 "TestNotificationCrossOrderDeliveryIntegration",
                 "payment-hub/tests/harness",
             ),
+            ("TestRefundSchema", "payment-hub/internal/postgres"),
+            ("TestRefundBasic", "payment-hub/tests"),
+            ("TestRefundConcurrency", "payment-hub/tests"),
+            (
+                "TestRefundMockTerminalEvidence",
+                "payment-hub/internal/mock",
+            ),
+            ("TestRefundRecovery", "payment-hub/tests"),
+            ("TestRefundLateRequest", "payment-hub/tests"),
+            ("TestRefundMigrationRecovery", "payment-hub/tests"),
         ):
             with self.subTest(name=name):
                 self.assertEqual(
@@ -3882,6 +3899,13 @@ class BindingContractTests(unittest.TestCase):
             "TestPaymentNotificationIsolation",
             "TestNotificationRegisteredCrashIntegration",
             "TestNotificationCrossOrderDeliveryIntegration",
+            "TestRefundSchema",
+            "TestRefundBasic",
+            "TestRefundConcurrency",
+            "TestRefundMockTerminalEvidence",
+            "TestRefundRecovery",
+            "TestRefundLateRequest",
+            "TestRefundMigrationRecovery",
         ):
             with self.subTest(target=target):
                 keys = tuple(
@@ -4113,7 +4137,7 @@ class SummaryContractTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, output)
                 self.assertIn(bindings[name], output)
-        self.assertEqual(len(keys), 36)
+        self.assertEqual(len(keys), 43)
         ordered = [
             line[len("- ") :]
             for line in output.splitlines()
@@ -4152,6 +4176,13 @@ class SummaryContractTests(unittest.TestCase):
             "TestPaymentNotificationIsolation",
             "TestNotificationRegisteredCrashIntegration",
             "TestNotificationCrossOrderDeliveryIntegration",
+            "TestRefundSchema",
+            "TestRefundBasic",
+            "TestRefundConcurrency",
+            "TestRefundMockTerminalEvidence",
+            "TestRefundRecovery",
+            "TestRefundLateRequest",
+            "TestRefundMigrationRecovery",
         ):
             with self.subTest(us2=name):
                 self.assertIn(name, output)

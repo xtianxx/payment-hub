@@ -423,6 +423,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          baseline_sha="74fc63f9b8110bb363e39cf0a081ea7669a7b662"
+          baseline_dir="$(mktemp -d "$RUNNER_TEMP/payment-hub-db/refund-baseline.XXXXXX")"
+          baseline_root="$baseline_dir/checkout"
+          git fetch --no-tags --depth=1 origin "$baseline_sha"
+          git cat-file -e "$baseline_sha^{commit}"
+          git worktree add --detach "$baseline_root" "$baseline_sha"
+          printf 'PAYMENT_HUB_REFUND_BASELINE_ROOT=%s\n' "$baseline_root" >> "$GITHUB_ENV"
           log="$RUNNER_TEMP/payment-hub-db/check-db-foundation.log"
           status_file="$RUNNER_TEMP/payment-hub-db/check-db-foundation.exit-code"
           status=0
@@ -433,6 +440,7 @@ jobs:
             --prepare-images \
             --cleanup-owned-resources \
             --artifact-root "$RUNNER_TEMP/payment-hub-db/artifacts" \
+            --refund-baseline-root "$baseline_root" \
             | tee "$log" || status=$?
           printf '%s\n' "$status" > "$status_file"
           exit "$status"

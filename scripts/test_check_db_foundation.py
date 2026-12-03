@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlparse
 from unittest import mock
 
 import importlib.util
@@ -90,6 +91,15 @@ TESTS_PACKAGE = "payment-hub/tests"
 POSTGRES_PACKAGE = "payment-hub/internal/postgres"
 MOCK_PACKAGE = "payment-hub/internal/mock"
 
+REFUND_REQUIRED_TEST_PACKAGE = {
+    "TestRefundSchema": POSTGRES_PACKAGE,
+    "TestRefundBasic": TESTS_PACKAGE,
+    "TestRefundConcurrency": TESTS_PACKAGE,
+    "TestRefundMockTerminalEvidence": MOCK_PACKAGE,
+    "TestRefundRecovery": TESTS_PACKAGE,
+    "TestRefundLateRequest": TESTS_PACKAGE,
+    "TestRefundMigrationRecovery": TESTS_PACKAGE,
+}
 REQUIRED_TEST_PACKAGE = {
     REQUIRED_INTEGRATION_TEST: HARNESS_PACKAGE,
     T020_REQUIRED_INTEGRATION_TEST: HARNESS_PACKAGE,
@@ -127,6 +137,7 @@ REQUIRED_TEST_PACKAGE = {
     PAYMENT_NOTIFICATION_ISOLATION: TESTS_PACKAGE,
     NOTIFICATION_REGISTERED_CRASH: HARNESS_PACKAGE,
     NOTIFICATION_CROSS_ORDER: HARNESS_PACKAGE,
+    **REFUND_REQUIRED_TEST_PACKAGE,
 }
 NOTIFICATION_REQUIRED_TEST_PACKAGE = {
     name: REQUIRED_TEST_PACKAGE[name]
@@ -302,6 +313,7 @@ def all_required_pass_output():
         + required_pass_output(CROSS_ENTRY_SECURITY)
         + required_pass_output(HTTP_DEMO)
         + notification_required_pass_output()
+        + "".join(required_pass_output(name) for name in REFUND_REQUIRED_TEST_PACKAGE)
     )
 
 
@@ -342,6 +354,7 @@ def roots_only_required_pass_output():
         + required_root_pass_output(PAYMENT_NOTIFICATION_ISOLATION)
         + required_root_pass_output(NOTIFICATION_REGISTERED_CRASH)
         + required_root_pass_output(NOTIFICATION_CROSS_ORDER)
+        + "".join(required_root_pass_output(name) for name in REFUND_REQUIRED_TEST_PACKAGE)
     )
 
 
@@ -458,6 +471,24 @@ class CheckDBFoundationMockTests(unittest.TestCase):
         self.launcher.docker = "/bin/true"
         self.launcher.docker_env = {}
         self.launcher.compose_env = {}
+        self.launcher.refund_baseline = {
+            "result": "ready",
+            "source": "explicit",
+            "source_sha": MOD.REFUND_BASELINE_SHA,
+            "binary_sha256": "e" * 64,
+        }
+        self.launcher._refund_baseline_binary = (
+            root / "refund-baseline" / "payment-hub"
+        )
+        self.launcher.refund_goose = {
+            "result": "ready",
+            "source": "verified-migration-image",
+            "image_id": "sha256:" + "d" * 64,
+            "binary_sha256": "f" * 64,
+            "version": "v3.29.0",
+        }
+        self.launcher._refund_goose_binary = root / "refund-goose" / "goose"
+        self.launcher._refund_goose_dir = root / "refund-goose"
 
     def _write_manifest_fixture(self, root):
         for relative in MOD.SOURCE_MANIFEST_EXPLICIT:
@@ -1029,7 +1060,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
                 self.assertEqual(required.get(name), "missing")
         self.assertIn("required-test-missing", problems)
 
-    def test_us2_parser_accepts_all_thirty_six_required_roots(self):
+    def test_us2_parser_accepts_all_current_required_entries(self):
         _, problems = self.launcher._parse_test_output(
             PACKAGE_OK_OUTPUT + all_required_pass_output(), "", 0
         )
@@ -1293,7 +1324,10 @@ class CheckDBFoundationMockTests(unittest.TestCase):
     def test_notification_required_bindings_are_exact_and_ordered(self):
         expected_names = tuple(NOTIFICATION_REQUIRED_TEST_PACKAGE)
         self.assertEqual(
-            tuple(MOD.REQUIRED_TEST_PACKAGES)[-len(expected_names):],
+            tuple(MOD.REQUIRED_TEST_PACKAGES)[
+                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE):
+                -len(REFUND_REQUIRED_TEST_PACKAGE)
+            ],
             expected_names,
         )
         for name, package in NOTIFICATION_REQUIRED_TEST_PACKAGE.items():
@@ -1408,7 +1442,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
 
     def test_us1_parser_accepts_all_eleven_required_roots(self):
         # Historical US1 11-entry subset remains independently green in the
-        # larger 36-entry launcher mapping.
+        # larger launcher mapping.
         required, problems = self.launcher._parse_required_test_results(
             PACKAGE_OK_OUTPUT + all_required_pass_output()
         )
@@ -1429,7 +1463,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(required.get(name), "pass")
 
-    def test_parser_accepts_all_thirty_six_required_roots(self):
+    def test_parser_accepts_all_forty_three_required_entries(self):
         _, problems = self.launcher._parse_test_output(
             PACKAGE_OK_OUTPUT + all_required_pass_output(), "", 0
         )
@@ -2534,6 +2568,760 @@ class CheckDBFoundationMockTests(unittest.TestCase):
         self.assertNotIn(
             canary,
             json.dumps(self.launcher._build_report(), sort_keys=True),
+        )
+
+
+class RefundDatabaseLauncherTests(unittest.TestCase):
+    """Mock-only refund database isolation, grants, and cleanup tests."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="refund-launcher-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.args = argparse.Namespace(
+            go="/bin/true",
+            cache_dir=str(root / "cache"),
+            prepare_images=False,
+            download_modules=False,
+            cleanup_owned_resources=False,
+            artifact_root=str(root / "artifacts"),
+        )
+        self.launcher = MOD.Launcher(self.args)
+        self.launcher.docker = "/bin/true"
+        self.launcher.docker_env = {}
+        self.launcher.compose_env = {}
+        self.launcher.container_id = "c" * 64
+        self.launcher.published_port = 54321
+        self.launcher.migration_image_id = "sha256:" + "d" * 64
+        self.launcher.refund_baseline = {
+            "result": "ready",
+            "source": "explicit",
+            "source_sha": MOD.REFUND_BASELINE_SHA,
+            "binary_sha256": "e" * 64,
+        }
+        self.launcher._refund_baseline_binary = (
+            root / "refund-baseline" / "payment-hub"
+        )
+        self.launcher.refund_goose = {
+            "result": "ready",
+            "source": "verified-migration-image",
+            "image_id": "sha256:" + "d" * 64,
+            "binary_sha256": "f" * 64,
+            "version": "v3.29.0",
+        }
+        self.launcher._refund_goose_binary = root / "refund-goose" / "goose"
+        self.launcher._refund_goose_dir = root / "refund-goose"
+
+    def _mark_refund_resources_created(self):
+        for kind in ("ordinary", "migration"):
+            record = self.launcher.refund[kind]
+            record["attempted"] = True
+            record["created"] = True
+        role = self.launcher.refund["role"]
+        role["attempted"] = True
+        role["created"] = True
+
+    def test_image_and_source_manifests_include_00005(self):
+        self.assertEqual(
+            MOD.MIGRATION_SQL_NAMES,
+            (
+                "00001_create_payment_orders.sql",
+                "00002_create_mock_transactions.sql",
+                "00003_create_result_handling_records.sql",
+                "00004_create_payment_notifications.sql",
+                "00005_create_refunds.sql",
+            ),
+        )
+        self.assertEqual(
+            MOD.IMAGE_KEY_FILES,
+            (
+                "deploy/Dockerfile.migrate",
+                "deploy/goose-entrypoint.sh",
+                "migrations/00001_create_payment_orders.sql",
+                "migrations/00002_create_mock_transactions.sql",
+                "migrations/00003_create_result_handling_records.sql",
+                "migrations/00004_create_payment_notifications.sql",
+                "migrations/00005_create_refunds.sql",
+            ),
+        )
+        self.assertIn(
+            "migrations/00005_create_refunds.sql",
+            MOD.SOURCE_MANIFEST_EXPLICIT,
+        )
+        self.assertEqual(
+            MOD.SOURCE_MANIFEST_EXPLICIT[-1],
+            "migrations/00005_create_refunds.sql",
+        )
+        self.assertEqual(MOD.REFUND_ORDINARY_MIGRATION_VERSION, 5)
+        self.assertEqual(MOD.REFUND_MIGRATION_SCENARIO_VERSION, 4)
+
+    def test_refund_environment_names_and_targets_are_explicit(self):
+        self.assertEqual(
+            MOD.REFUND_DATABASE_URL_ENV,
+            "PAYMENT_HUB_REFUND_TEST_DATABASE_URL",
+        )
+        self.assertEqual(
+            MOD.REFUND_ROLE_ENV, "PAYMENT_HUB_REFUND_TEST_ROLE"
+        )
+        self.assertEqual(
+            MOD.REFUND_MIGRATION_DATABASE_URL_ENV,
+            "PAYMENT_HUB_REFUND_MIGRATION_TEST_DATABASE_URL",
+        )
+        self.assertEqual(
+            MOD.REFUND_MIGRATION_RUNTIME_DATABASE_URL_ENV,
+            "PAYMENT_HUB_REFUND_MIGRATION_TEST_RUNTIME_DATABASE_URL",
+        )
+        env = self.launcher.refund_test_environment()
+        self.assertEqual(
+            set(env),
+            {
+                MOD.REFUND_DATABASE_URL_ENV,
+                MOD.REFUND_ROLE_ENV,
+                MOD.REFUND_MIGRATION_DATABASE_URL_ENV,
+                MOD.REFUND_MIGRATION_RUNTIME_DATABASE_URL_ENV,
+            },
+        )
+        ordinary = urlparse(env[MOD.REFUND_DATABASE_URL_ENV])
+        migration_runtime = urlparse(
+            env[MOD.REFUND_MIGRATION_RUNTIME_DATABASE_URL_ENV]
+        )
+        migration_management = urlparse(
+            env[MOD.REFUND_MIGRATION_DATABASE_URL_ENV]
+        )
+        self.assertEqual(env[MOD.REFUND_ROLE_ENV], self.launcher.refund_role)
+        self.assertEqual(ordinary.username, self.launcher.refund_role)
+        self.assertEqual(ordinary.password, MOD.REFUND_DB_PASSWORD)
+        self.assertEqual(
+            ordinary.path, "/" + self.launcher.refund_ordinary_database
+        )
+        self.assertEqual(
+            migration_runtime.username, self.launcher.refund_role
+        )
+        self.assertEqual(
+            migration_runtime.password, MOD.REFUND_DB_PASSWORD
+        )
+        self.assertEqual(
+            migration_runtime.path,
+            "/" + self.launcher.refund_migration_database,
+        )
+        self.assertEqual(
+            migration_management.username, MOD.MOCK_DB_USER
+        )
+        self.assertEqual(
+            migration_management.password, MOD.MOCK_DB_PASSWORD
+        )
+        self.assertEqual(
+            migration_management.path,
+            "/" + self.launcher.refund_migration_database,
+        )
+        self.assertNotEqual(
+            ordinary.path, "/" + self.launcher.database
+        )
+        self.assertNotEqual(
+            env[MOD.REFUND_DATABASE_URL_ENV],
+            env[MOD.REFUND_MIGRATION_DATABASE_URL_ENV],
+        )
+
+    def test_run_tests_exports_refund_environment_without_overwriting_main(self):
+        self.launcher._run_process_group = mock.Mock(
+            side_effect=[
+                completed(["go", "vet"], 0, "", ""),
+                completed(
+                    ["go", "test"],
+                    0,
+                    PACKAGE_OK_OUTPUT + all_required_pass_output(),
+                    "",
+                ),
+            ]
+        )
+        self.launcher.run_tests()
+        env = self.launcher._run_process_group.call_args_list[1].args[4]
+        main = urlparse(env["PAYMENT_HUB_TEST_DATABASE_URL"])
+        ordinary = urlparse(env[MOD.REFUND_DATABASE_URL_ENV])
+        self.assertEqual(main.path, "/" + self.launcher.database)
+        self.assertEqual(env["PAYMENT_HUB_TEST_RUN_ID"], self.launcher.run_id)
+        self.assertEqual(ordinary.username, self.launcher.refund_role)
+        self.assertNotEqual(main.path, ordinary.path)
+        self.assertIn(MOD.REFUND_ROLE_ENV, env)
+        self.assertIn(MOD.REFUND_MIGRATION_DATABASE_URL_ENV, env)
+        self.assertIn(MOD.REFUND_MIGRATION_RUNTIME_DATABASE_URL_ENV, env)
+        self.assertEqual(
+            env[MOD.REFUND_BASELINE_SOURCE_SHA_ENV], MOD.REFUND_BASELINE_SHA
+        )
+        self.assertEqual(
+            env[MOD.REFUND_BASELINE_BINARY_SHA256_ENV], "e" * 64
+        )
+        self.assertEqual(
+            env[MOD.REFUND_BASELINE_BINARY_ENV],
+            str(self.launcher._refund_baseline_binary),
+        )
+        self.assertEqual(
+            env[MOD.REFUND_GOOSE_BINARY_ENV],
+            str(self.launcher._refund_goose_binary),
+        )
+        self.assertEqual(
+            env[MOD.REFUND_GOOSE_BINARY_SHA256_ENV], "f" * 64
+        )
+
+    def test_refund_goose_environment_requires_verified_artifact(self):
+        self.assertEqual(
+            MOD.REFUND_GOOSE_BINARY_ENV,
+            "PAYMENT_HUB_REFUND_GOOSE_BINARY",
+        )
+        self.assertEqual(
+            MOD.REFUND_GOOSE_BINARY_SHA256_ENV,
+            "PAYMENT_HUB_REFUND_GOOSE_BINARY_SHA256",
+        )
+        env = self.launcher.refund_goose_environment()
+        self.assertEqual(
+            set(env),
+            {
+                MOD.REFUND_GOOSE_BINARY_ENV,
+                MOD.REFUND_GOOSE_BINARY_SHA256_ENV,
+            },
+        )
+        self.assertEqual(
+            env[MOD.REFUND_GOOSE_BINARY_SHA256_ENV], "f" * 64
+        )
+        self.launcher._refund_goose_binary = None
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher.refund_goose_environment()
+        self.assertEqual(raised.exception.kind, "artifact")
+
+    def test_refund_goose_cleanup_removes_private_artifact(self):
+        target_dir = Path(self.temp.name) / "refund-goose-cleanup"
+        target_dir.mkdir()
+        binary = target_dir / "goose"
+        binary.write_text("not-a-real-goose", encoding="utf-8")
+        self.launcher._refund_goose_dir = target_dir
+        cleanup = {"result": "pass", "errors": []}
+        self.launcher._cleanup_refund_goose(cleanup)
+        self.assertFalse(target_dir.exists())
+        self.assertTrue(cleanup["refund_goose"]["binary_removed"])
+        self.assertEqual(cleanup["refund_goose"]["result"], "pass")
+
+    def test_refund_goose_prepare_extracts_from_verified_image(self):
+        target_dir = (
+            self.launcher.cache
+            / MOD.REFUND_GOOSE_DIR_NAME
+            / self.launcher.run_id
+        )
+        expected_name = f"ph-db-{self.launcher.run_id[:12]}-goose-extract"
+
+        def fake_run(stage, kind, name, argv, env, timeout, allow_failure=False):
+            if kind == "container-preflight":
+                return completed(argv, 0, "", "")
+            if kind == "container-create":
+                return completed(argv, 0, "a" * 64 + "\n", "")
+            if kind == "container-copy":
+                destination = Path(argv[-1])
+                destination.write_text("fake-goose", encoding="utf-8")
+                destination.chmod(0o700)
+                return completed(argv, 0, "", "")
+            raise AssertionError(f"unexpected command kind {kind}")
+
+        self.launcher._run = mock.Mock(side_effect=fake_run)
+        self.launcher._inspect_container_state = mock.Mock(
+            return_value=(
+                {
+                    "Name": "/" + expected_name,
+                    "Image": self.launcher.migration_image_id,
+                    "Config": {
+                        "Labels": {
+                            "payment-hub.run-id": self.launcher.run_id,
+                            "payment-hub.scope": "db-foundation",
+                        }
+                    },
+                },
+                False,
+            )
+        )
+        self.launcher._stop_remove_container = mock.Mock()
+        self.launcher._run_process_group = mock.Mock(
+            return_value=completed(
+                [str(target_dir / "goose"), "-version"],
+                0,
+                MOD.EXPECTED_GOOSE_VERSION + "\n",
+                "",
+            )
+        )
+
+        self.launcher.prepare_refund_goose()
+
+        self.assertTrue((target_dir / "goose").is_file())
+        self.assertEqual(self.launcher.refund_goose["result"], "ready")
+        self.assertEqual(
+            self.launcher.refund_goose["source"], "verified-migration-image"
+        )
+        self.assertEqual(
+            self.launcher.refund_goose["image_id"],
+            self.launcher.migration_image_id,
+        )
+        self.assertEqual(len(self.launcher.refund_goose["binary_sha256"]), 64)
+        create_calls = [
+            call
+            for call in self.launcher._run.call_args_list
+            if call.args[1] == "container-create"
+        ]
+        copy_calls = [
+            call
+            for call in self.launcher._run.call_args_list
+            if call.args[1] == "container-copy"
+        ]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(create_calls[0].args[3][-1], self.launcher.migration_image_id)
+        self.assertEqual(len(copy_calls), 1)
+        self.assertEqual(
+            copy_calls[0].args[3][2],
+            "a" * 64 + ":" + MOD.REFUND_GOOSE_SOURCE_PATH,
+        )
+        self.launcher._stop_remove_container.assert_called_once()
+
+    def test_refund_baseline_environment_requires_verified_artifact(self):
+        self.assertEqual(
+            MOD.REFUND_BASELINE_SHA,
+            "74fc63f9b8110bb363e39cf0a081ea7669a7b662",
+        )
+        self.assertEqual(
+            MOD.REFUND_BASELINE_ROOT_ENV,
+            "PAYMENT_HUB_REFUND_BASELINE_ROOT",
+        )
+        self.assertEqual(
+            MOD.REFUND_BASELINE_BINARY_ENV,
+            "PAYMENT_HUB_REFUND_BASELINE_BINARY",
+        )
+        self.assertEqual(
+            MOD.REFUND_BASELINE_SOURCE_SHA_ENV,
+            "PAYMENT_HUB_REFUND_BASELINE_SOURCE_SHA",
+        )
+        self.assertEqual(
+            MOD.REFUND_BASELINE_BINARY_SHA256_ENV,
+            "PAYMENT_HUB_REFUND_BASELINE_BINARY_SHA256",
+        )
+        env = self.launcher.refund_baseline_environment()
+        self.assertEqual(
+            set(env),
+            {
+                MOD.REFUND_BASELINE_BINARY_ENV,
+                MOD.REFUND_BASELINE_SOURCE_SHA_ENV,
+                MOD.REFUND_BASELINE_BINARY_SHA256_ENV,
+            },
+        )
+        self.assertEqual(
+            env[MOD.REFUND_BASELINE_SOURCE_SHA_ENV], MOD.REFUND_BASELINE_SHA
+        )
+        self.launcher._refund_baseline_binary = None
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher.refund_baseline_environment()
+        self.assertEqual(raised.exception.kind, "artifact")
+
+    def test_refund_baseline_missing_local_commit_fails_closed(self):
+        self.launcher.args.refund_baseline_root = ""
+        self.launcher._run = mock.Mock(
+            return_value=completed(["git"], 1, "", "")
+        )
+        with mock.patch.dict(
+            "os.environ", {MOD.REFUND_BASELINE_ROOT_ENV: ""}
+        ):
+            with self.assertRaises(MOD.LauncherError) as raised:
+                self.launcher.prepare_refund_baseline()
+        self.assertEqual(raised.exception.kind, "source-missing")
+        self.assertEqual(self.launcher._run.call_count, 1)
+
+    def test_refund_baseline_rejects_current_worktree(self):
+        self.launcher.args.refund_baseline_root = str(self.launcher.repo)
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher.prepare_refund_baseline()
+        self.assertEqual(raised.exception.kind, "source-current")
+
+    def test_refund_baseline_explicit_checkout_requires_fixed_shallow_head(self):
+        checkout = Path(self.temp.name) / "baseline-checkout"
+        checkout.mkdir()
+        self.launcher.args.refund_baseline_root = str(checkout)
+        self.launcher._run = mock.Mock(
+            side_effect=[
+                completed(["git"], 0, "true\n", ""),
+                completed(["git"], 0, str(checkout) + "\n", ""),
+                completed(["git"], 0, "0" * 40 + "\n", ""),
+            ]
+        )
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher.prepare_refund_baseline()
+        self.assertEqual(raised.exception.kind, "source-sha")
+
+    def test_refund_baseline_cleanup_never_removes_an_explicit_root(self):
+        explicit = Path(self.temp.name) / "explicit-baseline"
+        explicit.mkdir()
+        self.launcher._refund_baseline_worktree = None
+        self.launcher._refund_baseline_build_dir = None
+        cleanup = {"result": "pass", "errors": []}
+        self.launcher._cleanup_refund_baseline(cleanup)
+        self.assertTrue(explicit.is_dir())
+        self.assertEqual(cleanup["refund_baseline"]["result"], "pass")
+        self.assertIsNone(
+            cleanup["refund_baseline"]["worktree_removed"]
+        )
+
+    def test_refund_baseline_root_environment_is_honored(self):
+        checkout = Path(self.temp.name) / "env-baseline"
+        checkout.mkdir()
+        self.launcher.args.refund_baseline_root = ""
+        with mock.patch.dict(
+            "os.environ", {MOD.REFUND_BASELINE_ROOT_ENV: str(checkout)}
+        ):
+            root, source = self.launcher._resolve_refund_baseline_source()
+        self.assertEqual(root, checkout.resolve())
+        self.assertEqual(source, "explicit")
+
+    def test_psql_keeps_credentials_out_of_argv(self):
+        self.launcher._run_with_stdin = mock.Mock(
+            return_value=completed(["psql"], 0, "0\n", "")
+        )
+        self.launcher._run_psql(
+            "refund-db",
+            "check",
+            "postgres",
+            MOD.MOCK_DB_USER,
+            MOD.MOCK_DB_PASSWORD,
+            "SELECT 1;",
+            30,
+        )
+        call = self.launcher._run_with_stdin.call_args
+        argv = " ".join(call.args[3])
+        env = call.args[4]
+        self.assertNotIn(MOD.MOCK_DB_PASSWORD, argv)
+        self.assertNotIn("postgresql://", argv)
+        self.assertNotIn("postgres://", argv)
+        self.assertEqual(env["PGUSER"], MOD.MOCK_DB_USER)
+        self.assertEqual(env["PGPASSWORD"], MOD.MOCK_DB_PASSWORD)
+        self.assertEqual(env["PGDATABASE"], "postgres")
+        self.assertEqual(call.args[5], "SELECT 1;")
+
+    def test_refund_role_grants_are_exact_and_least_privilege(self):
+        captured = []
+        self.launcher._run_psql = mock.Mock(
+            side_effect=lambda *args, **kwargs: (
+                captured.append(args),
+                completed([], 0, "", ""),
+            )[1]
+        )
+        self.launcher._apply_refund_grants(
+            "grants", MOD.REFUND_RUNTIME_GRANTS, self.launcher.refund_ordinary_database
+        )
+        self.assertEqual(len(captured), 1)
+        sql = captured[0][5]
+        for grant in (
+            "GRANT CONNECT ON DATABASE",
+            "GRANT USAGE ON SCHEMA public",
+            "GRANT SELECT, INSERT, UPDATE ON payment_orders",
+            "GRANT SELECT, INSERT, UPDATE ON payment_notifications",
+            "GRANT SELECT, INSERT ON mock_transactions",
+            "GRANT SELECT, INSERT ON result_handling_records",
+            "GRANT SELECT ON goose_db_version",
+            "GRANT SELECT, INSERT ON refund_orders",
+            "GRANT UPDATE (result, confirmed_at) ON refund_orders",
+            "GRANT SELECT, INSERT ON mock_refund_transactions",
+        ):
+            with self.subTest(grant=grant):
+                self.assertIn(grant, sql)
+        self.assertNotIn("GRANT DELETE", sql)
+        self.assertNotIn("GRANT TRUNCATE", sql)
+        self.assertNotIn("GRANT UPDATE ON refund_orders", sql)
+        self.assertNotIn(
+            "GRANT UPDATE ON mock_refund_transactions", sql
+        )
+        for statement in MOD.REFUND_MIGRATION_LANE_GRANTS:
+            self.assertNotIn("refund_orders", statement)
+            self.assertNotIn("mock_refund_transactions", statement)
+        self.assertTrue(
+            any(
+                "goose_db_version" in statement
+                for statement in MOD.REFUND_MIGRATION_LANE_GRANTS
+            )
+        )
+
+    def test_create_refund_database_records_management_ownership(self):
+        self.launcher._run_psql = mock.Mock(
+            side_effect=[
+                completed(["psql"], 0, "", ""),
+                completed(["psql"], 0, "1\n", ""),
+                completed(["psql"], 0, MOD.MOCK_DB_USER + "\n", ""),
+            ]
+        )
+        self.launcher._create_refund_database("ordinary")
+        record = self.launcher.refund["ordinary"]
+        self.assertTrue(record["attempted"])
+        self.assertTrue(record["created"])
+        self.assertEqual(record["owner"], MOD.MOCK_DB_USER)
+
+        self.launcher.refund["migration"]["attempted"] = False
+        self.launcher.refund["migration"]["created"] = False
+        self.launcher._run_psql = mock.Mock(
+            side_effect=[
+                completed(["psql"], 0, "", ""),
+                completed(["psql"], 0, "1\n", ""),
+                completed(["psql"], 0, "someone_else\n", ""),
+            ]
+        )
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher._create_refund_database("migration")
+        self.assertEqual(raised.exception.kind, "owner")
+        self.assertFalse(self.launcher.refund["migration"]["created"])
+
+    def test_prepare_refund_databases_orchestrates_two_isolated_lanes(self):
+        calls = []
+
+        def recorder(name):
+            def record(*args, **kwargs):
+                calls.append((name, args, kwargs))
+                return None
+
+            return record
+
+        for name in (
+            "_assert_refund_database_absent",
+            "_assert_refund_role_absent",
+            "_create_refund_database",
+            "_migrate_refund_ordinary_database",
+            "_migrate_refund_migration_scenario",
+            "_create_refund_role",
+            "_apply_refund_grants",
+            "_verify_migration_scenario_runtime_role",
+        ):
+            setattr(self.launcher, name, mock.Mock(side_effect=recorder(name)))
+
+        self.launcher.prepare_refund_databases()
+        self.assertEqual(
+            [entry[0] for entry in calls],
+            [
+                "_assert_refund_database_absent",
+                "_assert_refund_database_absent",
+                "_assert_refund_role_absent",
+                "_create_refund_database",
+                "_create_refund_database",
+                "_migrate_refund_ordinary_database",
+                "_migrate_refund_migration_scenario",
+                "_create_refund_role",
+                "_apply_refund_grants",
+                "_verify_migration_scenario_runtime_role",
+            ],
+        )
+        self.assertEqual(
+            [entry[1] for entry in calls[:3]],
+            [
+                (self.launcher.refund_ordinary_database, "ordinary"),
+                (self.launcher.refund_migration_database, "migration scenario"),
+                (),
+            ],
+        )
+        self.assertEqual(
+            [entry[1] for entry in calls[3:5]],
+            [("ordinary",), ("migration",)],
+        )
+        grants_call = calls[8]
+        self.assertEqual(
+            grants_call[1][1], MOD.REFUND_MIGRATION_LANE_GRANTS
+        )
+        self.assertEqual(
+            grants_call[1][2], self.launcher.refund_migration_database
+        )
+        self.assertEqual(self.launcher.refund["result"], "prepared")
+
+    def test_prepare_refund_databases_fails_closed_on_existing_database(self):
+        self.launcher._run_psql = mock.Mock(
+            return_value=completed(["psql"], 0, "1\n", "")
+        )
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher.prepare_refund_databases()
+        self.assertEqual(raised.exception.stage, "refund-db")
+        self.assertEqual(raised.exception.kind, "exists")
+        self.assertEqual(self.launcher._run_psql.call_count, 1)
+        self.assertFalse(self.launcher.refund["ordinary"]["attempted"])
+
+    def test_migration_scenario_script_never_contains_00005(self):
+        events = (
+            '{"event":"migration","command":"up","status":"started"}\n'
+            '{"event":"migration","command":"up","status":"ok"}\n'
+        )
+        self.launcher._run_tool_container = mock.Mock(
+            return_value=(0, events)
+        )
+        self.launcher._goose_max_version = mock.Mock(return_value=4)
+        self.launcher._migrate_refund_migration_scenario()
+        call = self.launcher._run_tool_container.call_args
+        arguments = call.args[2]
+        self.assertEqual(arguments[0], "-c")
+        script = arguments[1]
+        self.assertIn("00001_create_payment_orders.sql", script)
+        self.assertIn("00004_create_payment_notifications.sql", script)
+        self.assertNotIn("00005_create_refunds.sql", script)
+        self.assertEqual(call.kwargs["entrypoint"], "/bin/sh")
+        self.assertEqual(call.kwargs["network"], self.launcher.network_name)
+        self.assertIn(
+            "/" + self.launcher.refund_migration_database,
+            call.kwargs["container_env"]["GOOSE_DBSTRING"],
+        )
+        self.assertTrue(self.launcher.refund["migration"]["migrated"])
+
+    def test_refund_ordinary_migration_requires_version_five(self):
+        events = (
+            '{"event":"migration","command":"up","status":"started"}\n'
+            '{"event":"migration","command":"up","status":"ok"}\n'
+        )
+        self.launcher._run_tool_container = mock.Mock(
+            return_value=(0, events)
+        )
+        self.launcher._goose_max_version = mock.Mock(return_value=4)
+        with self.assertRaises(MOD.LauncherError) as raised:
+            self.launcher._migrate_refund_ordinary_database()
+        self.assertEqual(raised.exception.kind, "migration-version")
+        self.assertFalse(
+            self.launcher.refund["ordinary"]["migrated"]
+        )
+
+    def test_cleanup_drops_both_refund_databases_and_role(self):
+        self._mark_refund_resources_created()
+        self.launcher._refund_database_exists = mock.Mock(
+            side_effect=[True, False, True, False]
+        )
+        self.launcher._refund_role_exists = mock.Mock(
+            side_effect=[True, False]
+        )
+        self.launcher._run_psql = mock.Mock(
+            return_value=completed(["psql"], 0, "", "")
+        )
+        self.launcher.cleanup_safely()
+        self.assertEqual(self.launcher.cleanup["result"], "pass")
+        self.assertEqual(self.launcher.refund["cleanup"]["result"], "pass")
+        statements = [
+            call.args[5] for call in self.launcher._run_psql.call_args_list
+        ]
+        self.assertEqual(len(statements), 3)
+        self.assertIn("DROP DATABASE IF EXISTS", statements[0])
+        self.assertIn("WITH (FORCE)", statements[0])
+        self.assertIn("DROP DATABASE IF EXISTS", statements[1])
+        self.assertIn("WITH (FORCE)", statements[1])
+        self.assertIn("DROP ROLE IF EXISTS", statements[2])
+        self.assertTrue(
+            self.launcher.refund["ordinary"]["dropped"]
+        )
+        self.assertTrue(
+            self.launcher.refund["migration"]["dropped"]
+        )
+        self.assertTrue(self.launcher.refund["role"]["dropped"])
+        self.assertTrue(
+            self.launcher._build_report()["refund"]["ordinary"]["absent"]
+        )
+
+    def test_refund_databases_are_dropped_before_compose_down(self):
+        self._mark_refund_resources_created()
+        self.launcher.compose_attempted = True
+        events = []
+        self.launcher._refund_database_exists = mock.Mock(
+            side_effect=[True, False, True, False]
+        )
+        self.launcher._refund_role_exists = mock.Mock(
+            side_effect=[True, False]
+        )
+        self.launcher._run_psql = mock.Mock(
+            side_effect=lambda *args, **kwargs: (
+                events.append("refund-drop"),
+                completed(["psql"], 0, "", ""),
+            )[1]
+        )
+        self.launcher._collect_compose_resources = mock.Mock(
+            side_effect=lambda: (
+                events.append("compose-collect"),
+                {
+                    "containers": [],
+                    "networks": [],
+                    "network": None,
+                    "volumes": [],
+                    "volume": None,
+                },
+            )[1]
+        )
+        self.launcher._run = mock.Mock(
+            side_effect=lambda *args, **kwargs: (
+                events.append("compose-down"),
+                completed(["docker", "compose"], 0, "", ""),
+            )[1]
+        )
+        self.launcher._list_ids = mock.Mock(return_value=[])
+        self.launcher._exact_network_names = mock.Mock(return_value=[])
+        self.launcher.cleanup_safely()
+        self.assertIn("refund-drop", events)
+        self.assertIn("compose-down", events)
+        self.assertLess(
+            events.index("refund-drop"), events.index("compose-down")
+        )
+
+    def test_cleanup_after_partial_refund_setup_drops_created_database(self):
+        self.launcher.refund["ordinary"]["attempted"] = True
+        self.launcher.refund["ordinary"]["created"] = True
+        self.launcher.refund["migration"]["attempted"] = True
+        self.launcher._refund_database_exists = mock.Mock(
+            side_effect=[True, False, False, False]
+        )
+        self.launcher._refund_role_exists = mock.Mock(
+            side_effect=[False]
+        )
+        self.launcher._run_psql = mock.Mock(
+            return_value=completed(["psql"], 0, "", "")
+        )
+        self.launcher.cleanup_safely()
+        self.assertEqual(self.launcher.refund["cleanup"]["result"], "pass")
+        statements = [
+            call.args[5] for call in self.launcher._run_psql.call_args_list
+        ]
+        self.assertEqual(len(statements), 1)
+        self.assertIn(
+            self.launcher.refund_ordinary_database, statements[0]
+        )
+        self.assertIn("WITH (FORCE)", statements[0])
+        self.assertTrue(
+            self.launcher.refund["ordinary"]["dropped"]
+        )
+
+    def test_cleanup_failure_keeps_refund_lane_and_report_red(self):
+        self._mark_refund_resources_created()
+        self.launcher._refund_database_exists = mock.Mock(
+            side_effect=[True, True, False, False]
+        )
+        self.launcher._refund_role_exists = mock.Mock(
+            side_effect=[False, False]
+        )
+        self.launcher._run_psql = mock.Mock(
+            return_value=completed(["psql"], 0, "", "")
+        )
+        self.launcher.cleanup_safely()
+        self.assertEqual(self.launcher.cleanup["result"], "fail")
+        self.assertEqual(self.launcher.refund["cleanup"]["result"], "fail")
+        self.assertIn(
+            "cleanup:refund-db-ordinary-remains",
+            self.launcher.cleanup["errors"],
+        )
+        self.assertEqual(self.launcher._build_report()["result"], "fail")
+
+    def test_refund_report_contains_no_credentials_or_dsn(self):
+        self._mark_refund_resources_created()
+        report = self.launcher._build_report()
+        encoded = json.dumps(report, sort_keys=True)
+        for forbidden in (
+            MOD.REFUND_DB_PASSWORD,
+            MOD.MOCK_DB_PASSWORD,
+            "postgresql://",
+            "postgres://",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, encoded)
+        self.assertEqual(
+            report["refund"]["ordinary"]["name"],
+            self.launcher.refund_ordinary_database,
+        )
+        self.assertEqual(
+            report["refund"]["migration"]["name"],
+            self.launcher.refund_migration_database,
         )
 
 

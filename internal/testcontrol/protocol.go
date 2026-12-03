@@ -13,6 +13,7 @@ import (
 const (
 	Version        = 1
 	Version2       = 2
+	Version3       = 3
 	MaxFrameBytes  = 4096
 	MaxRecords     = 4096
 	MaxGenerations = 64
@@ -20,6 +21,11 @@ const (
 	// CapabilityQueryControl is the only v2 begin capability. It is not a
 	// free-form set: v2 negotiation succeeds only with this exact value.
 	CapabilityQueryControl = "query-control-v1"
+
+	// CapabilityRefundControl is the only v3 begin capability. Version3 is a
+	// separate, explicit refund-control opt-in; it keeps the v2 query-control
+	// fields and the legacy payment observations but does not change v1/v2.
+	CapabilityRefundControl = "refund-control-v1"
 )
 
 // QueryScenario is the closed set of trusted query-control scenarios. It is
@@ -67,6 +73,11 @@ type Kind string
 const (
 	KindPayment Kind = "PAYMENT"
 	KindQuery   Kind = "QUERY"
+
+	// Refund events are v3-only and always identified by the Hub refund UUID
+	// in order_id. They never reuse PAYMENT or QUERY observations.
+	KindRefundInitiation   Kind = "REFUND_INITIATION"
+	KindRefundVerification Kind = "REFUND_VERIFICATION"
 )
 
 type Point string
@@ -77,13 +88,28 @@ const (
 	PointSavingResult    Point = "SAVING_RESULT"
 	PointResultCommitted Point = "RESULT_COMMITTED"
 	PointQueryApplied    Point = "QUERY_APPLIED"
+
+	// Refund phases are v3-only. Each pair is the pre-commit and post-commit
+	// observation of one Hub or Mock transaction; order_id is the Hub refund
+	// UUID.
+	PointRefundRegistering   Point = "REFUND_REGISTERING"
+	PointRefundRegistered    Point = "REFUND_REGISTERED"
+	PointRefundMockSaving    Point = "REFUND_MOCK_SAVING"
+	PointRefundMockCommitted Point = "REFUND_MOCK_COMMITTED"
+	// PointRefundVerifying is the test-mode-only observation immediately
+	// before the one read-only Mock verification. It is not a Mock call and
+	// never counts as a refund verification.
+	PointRefundVerifying  Point = "REFUND_VERIFYING"
+	PointRefundConfirming Point = "REFUND_CONFIRMING"
+	PointRefundConfirmed  Point = "REFUND_CONFIRMED"
 )
 
 type Action string
 
 const (
-	ActionContinue    Action = "continue"
-	ActionReplyHidden Action = "reply_hidden"
+	ActionContinue       Action = "continue"
+	ActionReplyHidden    Action = "reply_hidden"
+	ActionRollbackHidden Action = "rollback_hidden"
 )
 
 type Directive string
@@ -91,6 +117,27 @@ type Directive string
 const (
 	DirectiveSucceeded Directive = "SUCCEEDED"
 	DirectiveFailed    Directive = "FAILED"
+	// DirectiveUnsealedFailed is the v3 refund-test-only decision that returns
+	// a four-field-matching FAILED candidate without a committed or sealed Mock
+	// fact. The Hub must classify it as invalid evidence and must not confirm.
+	// It is never a valid payment directive.
+	DirectiveUnsealedFailed Directive = "UNSEALED_FAILED"
+
+	// The remaining values are the closed v3-only refund-evidence matrix. They
+	// are carried in the existing ACK directive field only for refund
+	// initiation/verification. Each one is a one-shot injected proof candidate;
+	// none can confirm a refund or create a Mock row.
+	DirectiveMissingRefundID   Directive = "MISSING_REFUND_ID"
+	DirectiveMismatchRefundID  Directive = "MISMATCH_REFUND_ID"
+	DirectiveMissingPaymentID  Directive = "MISSING_ORIGINAL_PAYMENT_ID"
+	DirectiveMismatchPaymentID Directive = "MISMATCH_ORIGINAL_PAYMENT_ID"
+	DirectiveMissingAmount     Directive = "MISSING_AMOUNT"
+	DirectiveMismatchAmount    Directive = "MISMATCH_AMOUNT"
+	DirectiveMissingCurrency   Directive = "MISSING_CURRENCY"
+	DirectiveMismatchCurrency  Directive = "MISMATCH_CURRENCY"
+	DirectiveNonTerminalResult Directive = "NON_TERMINAL_RESULT"
+	DirectiveMissingMockFact   Directive = "MISSING_MOCK_FACT"
+	DirectiveIndeterminateMock Directive = "INDETERMINATE_MOCK"
 )
 
 type FaultCode string
@@ -103,15 +150,17 @@ const (
 )
 
 var (
-	ErrProtocol     = errors.New("testcontrol: protocol error")
-	ErrControlFault = errors.New("testcontrol: control fault")
-	ErrReplyHidden  = errors.New("testcontrol: reply hidden")
-	ErrUncertain    = errors.New("testcontrol: uncertain")
+	ErrProtocol       = errors.New("testcontrol: protocol error")
+	ErrControlFault   = errors.New("testcontrol: control fault")
+	ErrReplyHidden    = errors.New("testcontrol: reply hidden")
+	ErrRollbackHidden = errors.New("testcontrol: rollback hidden")
+	ErrUncertain      = errors.New("testcontrol: uncertain")
 )
 
 type Session struct {
 	// Version is the explicit protocol opt-in. Zero keeps the legacy v1
-	// boundary; v2 is required for query-control.
+	// boundary; v2 is required for query-control; v3 is required for
+	// refund-control and also keeps the v2 query-control fields.
 	Version    int
 	Socket     string
 	RunID      string
@@ -145,7 +194,8 @@ type Frame struct {
 	PaymentCallSeq  *uint64    `json:"payment_call_seq,omitempty"`
 	AppliedResult   *Directive `json:"applied_result,omitempty"`
 
-	// v2 query-control extension. These fields are rejected in v1 frames.
+	// v2 query-control extension and v3 refund-control extension. These
+	// fields are rejected in v1 frames.
 	Capability     string         `json:"capability,omitempty"`
 	QueryDirective *QueryScenario `json:"query_directive,omitempty"`
 	QueryCallSeq   *uint64        `json:"query_call_seq,omitempty"`
@@ -244,7 +294,7 @@ func parseObject(body []byte) (map[string]json.RawMessage, error) {
 
 func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 	version, err := decodeIntField(fields, "v")
-	if err != nil || (version != Version && version != Version2) {
+	if err != nil || (version != Version && version != Version2 && version != Version3) {
 		return Frame{}, errFrame
 	}
 	typeValue, err := decodeStringField(fields, "type")
@@ -252,7 +302,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 		return Frame{}, errFrame
 	}
 	frameType := Type(typeValue)
-	v2 := version == Version2
+	v2Plus := version >= Version2
 
 	if frameType == TypeFault {
 		if err := requireExactKeys(fields, "v", "type", "code"); err != nil {
@@ -272,7 +322,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 	switch frameType {
 	case TypeBegin:
 		keys := append([]string{}, identityKeys...)
-		if v2 {
+		if v2Plus {
 			keys = append(keys, "capability")
 		}
 		if err := requireExactKeys(fields, keys...); err != nil {
@@ -284,7 +334,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 		}
 	case TypeReach:
 		optional := []string{"payment_call_seq", "applied_result"}
-		if v2 {
+		if v2Plus {
 			optional = append(optional, "query_call_seq", "query_outcome")
 		}
 		if err := requireExactOrOptionalKeys(fields, append(append([]string{}, identityKeys...), "seq", "point", "order_id"), optional...); err != nil {
@@ -302,7 +352,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 		switch Type(forValue) {
 		case TypeBegin:
 			keys := append(append([]string{}, identityKeys...), "for")
-			if v2 {
+			if v2Plus {
 				keys = append(keys, "capability")
 			}
 			if err := requireExactKeys(fields, keys...); err != nil {
@@ -310,7 +360,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 			}
 		case TypeCall:
 			optional := []string{"directive"}
-			if v2 {
+			if v2Plus {
 				optional = append(optional, "query_directive")
 			}
 			if err := requireExactOrOptionalKeys(fields, append(append([]string{}, identityKeys...), "seq", "for"), optional...); err != nil {
@@ -358,7 +408,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 
 	switch frameType {
 	case TypeBegin:
-		if v2 {
+		if v2Plus {
 			capability, err := decodeStringField(fields, "capability")
 			if err != nil {
 				return Frame{}, errFrame
@@ -414,7 +464,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 			frame.PaymentCallSeq = &callSeq
 			frame.AppliedResult = &applied
 		}
-		if v2 {
+		if v2Plus {
 			rawQuerySeq, hasQuerySeq := fields["query_call_seq"]
 			rawQueryOutcome, hasQueryOutcome := fields["query_outcome"]
 			if hasQuerySeq != hasQueryOutcome {
@@ -444,7 +494,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 		frame.For = Type(forValue)
 		switch frame.For {
 		case TypeBegin:
-			if v2 {
+			if v2Plus {
 				capability, err := decodeStringField(fields, "capability")
 				if err != nil {
 					return Frame{}, errFrame
@@ -464,7 +514,7 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 				}
 				frame.Directive = &directive
 			}
-			if v2 {
+			if v2Plus {
 				if raw, ok := fields["query_directive"]; ok {
 					scenario, err := decodeQueryScenarioRaw(raw)
 					if err != nil {
@@ -500,10 +550,10 @@ func frameFromFields(fields map[string]json.RawMessage) (Frame, error) {
 }
 
 func validateFrame(frame Frame) error {
-	if frame.Version != Version && frame.Version != Version2 {
+	if frame.Version != Version && frame.Version != Version2 && frame.Version != Version3 {
 		return errFrame
 	}
-	v2 := frame.Version == Version2
+	v2Plus := frame.Version >= Version2
 	if frame.Type == TypeFault {
 		if !validFaultCode(frame.Code) {
 			return errFrame
@@ -532,7 +582,7 @@ func validateFrame(frame Frame) error {
 		!utf8.ValidString(frame.EventID) || !utf8.ValidString(frame.OrderID) {
 		return errFrame
 	}
-	if !v2 && (frame.Capability != "" || frame.QueryDirective != nil ||
+	if !v2Plus && (frame.Capability != "" || frame.QueryDirective != nil ||
 		frame.QueryCallSeq != nil || frame.QueryOutcome != nil) {
 		return errFrame
 	}
@@ -542,12 +592,19 @@ func validateFrame(frame Frame) error {
 		if !validLowerHex32(frame.EventID) {
 			return errFrame
 		}
-		if v2 {
+		switch frame.Version {
+		case Version2:
 			if frame.Capability != CapabilityQueryControl {
 				return errFrame
 			}
-		} else if frame.Capability != "" {
-			return errFrame
+		case Version3:
+			if frame.Capability != CapabilityRefundControl {
+				return errFrame
+			}
+		default:
+			if frame.Capability != "" {
+				return errFrame
+			}
 		}
 		if frame.Seq != 0 || frame.Kind != "" || frame.Point != "" || frame.OrderID != "" ||
 			frame.ExpectedLastSeq != nil || frame.For != "" || frame.Action != "" || frame.Code != "" ||
@@ -556,7 +613,7 @@ func validateFrame(frame Frame) error {
 			return errFrame
 		}
 	case TypeCall:
-		if frame.Seq < 1 || frame.Seq > MaxRecords || !validKind(frame.Kind) ||
+		if frame.Seq < 1 || frame.Seq > MaxRecords || !validKindForVersion(frame.Version, frame.Kind) ||
 			!validUUIDv4(frame.OrderID) || !validCallEventID(frame.EventID, frame.Seq) {
 			return errFrame
 		}
@@ -591,16 +648,16 @@ func validateFrame(frame Frame) error {
 			return errFrame
 		}
 		if frame.QueryCallSeq != nil {
-			if !v2 || frame.Point != PointQueryApplied ||
+			if !v2Plus || frame.Point != PointQueryApplied ||
 				*frame.QueryCallSeq < 1 || *frame.QueryCallSeq >= frame.Seq ||
 				!validQueryOutcome(*frame.QueryOutcome) {
 				return errFrame
 			}
 		}
-		if v2 && frame.Point == PointQueryApplied && frame.QueryCallSeq == nil {
+		if v2Plus && frame.Point == PointQueryApplied && frame.QueryCallSeq == nil {
 			return errFrame
 		}
-		if v2 && frame.Point != PointQueryApplied && frame.QueryCallSeq != nil {
+		if v2Plus && frame.Point != PointQueryApplied && frame.QueryCallSeq != nil {
 			return errFrame
 		}
 	case TypeSeal:
@@ -619,10 +676,17 @@ func validateFrame(frame Frame) error {
 		if !validAckTarget(frame.For) {
 			return errFrame
 		}
-		if v2 {
+		if v2Plus {
 			if frame.For == TypeBegin {
-				if frame.Capability != CapabilityQueryControl {
-					return errFrame
+				switch frame.Version {
+				case Version2:
+					if frame.Capability != CapabilityQueryControl {
+						return errFrame
+					}
+				case Version3:
+					if frame.Capability != CapabilityRefundControl {
+						return errFrame
+					}
 				}
 			} else if frame.Capability != "" {
 				return errFrame
@@ -651,7 +715,9 @@ func validateFrame(frame Frame) error {
 				frame.QueryCallSeq != nil || frame.QueryOutcome != nil {
 				return errFrame
 			}
-			if frame.Directive != nil && !validDirective(*frame.Directive) {
+			if frame.Directive != nil &&
+				(!validAckDirective(*frame.Directive) ||
+					(frame.Version < Version3 && validEvidenceDirective(*frame.Directive))) {
 				return errFrame
 			}
 			if frame.QueryDirective != nil && !validQueryScenario(*frame.QueryDirective) {
@@ -662,7 +728,7 @@ func validateFrame(frame Frame) error {
 			}
 		case TypeReach:
 			if frame.Seq < 1 || frame.Seq > MaxRecords || !validCallEventID(frame.EventID, frame.Seq) ||
-				!validAction(frame.Action) {
+				!validActionForVersion(frame.Version, frame.Action) {
 				return errFrame
 			}
 			if frame.ExpectedLastSeq != nil || frame.Kind != "" || frame.Point != "" ||
@@ -692,7 +758,32 @@ func validPointForVersion(version int, value Point) bool {
 	case PointRegistered, PointMockCommitted, PointSavingResult, PointResultCommitted:
 		return true
 	case PointQueryApplied:
-		return version == Version2
+		return version >= Version2
+	case PointRefundRegistering, PointRefundRegistered, PointRefundMockSaving,
+		PointRefundMockCommitted, PointRefundVerifying, PointRefundConfirming, PointRefundConfirmed:
+		return version >= Version3
+	default:
+		return false
+	}
+}
+
+func validRefundPoint(value Point) bool {
+	return value == PointRefundVerifying || refundPreCommitPoint(value) || refundPostCommitPoint(value)
+}
+
+func refundPreCommitPoint(value Point) bool {
+	switch value {
+	case PointRefundRegistering, PointRefundMockSaving, PointRefundConfirming:
+		return true
+	default:
+		return false
+	}
+}
+
+func refundPostCommitPoint(value Point) bool {
+	switch value {
+	case PointRefundRegistered, PointRefundMockCommitted, PointRefundConfirmed:
+		return true
 	default:
 		return false
 	}
@@ -807,7 +898,7 @@ func decodeDirectiveRaw(raw json.RawMessage) (Directive, error) {
 		return "", errFrame
 	}
 	directive := Directive(*value)
-	if !validDirective(directive) {
+	if !validAckDirective(directive) {
 		return "", errFrame
 	}
 	return directive, nil
@@ -867,6 +958,17 @@ func validKind(value Kind) bool {
 	return value == KindPayment || value == KindQuery
 }
 
+func validKindForVersion(version int, value Kind) bool {
+	switch value {
+	case KindPayment, KindQuery:
+		return true
+	case KindRefundInitiation, KindRefundVerification:
+		return version >= Version3
+	default:
+		return false
+	}
+}
+
 func validPoint(value Point) bool {
 	switch value {
 	case PointRegistered, PointMockCommitted, PointSavingResult, PointResultCommitted:
@@ -876,12 +978,44 @@ func validPoint(value Point) bool {
 	}
 }
 
-func validAction(value Action) bool {
-	return value == ActionContinue || value == ActionReplyHidden
+func validActionForVersion(version int, value Action) bool {
+	switch value {
+	case ActionContinue, ActionReplyHidden:
+		return true
+	case ActionRollbackHidden:
+		return version >= Version3
+	default:
+		return false
+	}
 }
 
 func validDirective(value Directive) bool {
 	return value == DirectiveSucceeded || value == DirectiveFailed
+}
+
+// validEvidenceDirective is the closed v3-only refund-evidence matrix. It is
+// carried only in a refund initiation/verification ACK and never in a payment
+// directive or applied result.
+func validEvidenceDirective(value Directive) bool {
+	switch value {
+	case DirectiveUnsealedFailed,
+		DirectiveMissingRefundID, DirectiveMismatchRefundID,
+		DirectiveMissingPaymentID, DirectiveMismatchPaymentID,
+		DirectiveMissingAmount, DirectiveMismatchAmount,
+		DirectiveMissingCurrency, DirectiveMismatchCurrency,
+		DirectiveNonTerminalResult, DirectiveMissingMockFact,
+		DirectiveIndeterminateMock:
+		return true
+	default:
+		return false
+	}
+}
+
+// validAckDirective is the wider closed set accepted only in an ACK call. The
+// v3-only evidence values are further restricted to refund control by the
+// client ACK validator; payment applied results never use this set.
+func validAckDirective(value Directive) bool {
+	return validDirective(value) || validEvidenceDirective(value)
 }
 
 func validFaultCode(value FaultCode) bool {

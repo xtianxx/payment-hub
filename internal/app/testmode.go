@@ -8,6 +8,7 @@ import (
 	"payment-hub/internal/mock"
 	"payment-hub/internal/payment"
 	"payment-hub/internal/postgres"
+	"payment-hub/internal/refund"
 	"payment-hub/internal/testcontrol"
 )
 
@@ -31,7 +32,7 @@ var (
 type TestModeConfig struct {
 	Enabled bool
 	// Version is the explicit protocol opt-in. Zero keeps the legacy v1
-	// boundary; v2 is required for query-control.
+	// boundary; v2 enables query control and v3 also enables refund control.
 	Version int
 	Session testcontrol.Session
 
@@ -115,6 +116,8 @@ func LoadTestModeControlVersion(lookup func(string) (string, bool)) (int, error)
 		return testcontrol.Version, nil
 	case "2":
 		return testcontrol.Version2, nil
+	case "3":
+		return testcontrol.Version3, nil
 	default:
 		return 0, ErrTestModeConfig
 	}
@@ -141,7 +144,7 @@ func OpenTestMode(ctx context.Context, cfg TestModeConfig) (*TestMode, error) {
 	if version == 0 {
 		version = testcontrol.Version
 	}
-	if version != testcontrol.Version && version != testcontrol.Version2 {
+	if version != testcontrol.Version && version != testcontrol.Version2 && version != testcontrol.Version3 {
 		return nil, ErrTestModeConfig
 	}
 	session := cfg.Session
@@ -175,6 +178,79 @@ func (tm *TestMode) PostgresHooks() *postgres.Hooks {
 		return nil
 	}
 	return tm.postgresHooks
+}
+
+func (tm *TestMode) refundControlEnabled() bool {
+	return tm != nil && tm.client != nil && tm.version == testcontrol.Version3
+}
+
+// refundInitiationDirective selects exactly one private per-call refund
+// decision. It is the single control call used by both the normal test-mode
+// result chooser and the injected-evidence wrapper; no business field selects
+// or influences the directive.
+func (tm *TestMode) refundInitiationDirective(ctx context.Context, order refund.RefundOrder) (testcontrol.Directive, bool, error) {
+	if !tm.refundControlEnabled() {
+		return "", false, refund.ErrUnavailable
+	}
+	call, err := tm.client.RefundInitiation(ctx, string(order.ID))
+	if err != nil {
+		return "", false, refund.ErrUnavailable
+	}
+	directive, present := call.Directive()
+	return directive, present, nil
+}
+
+func (tm *TestMode) chooseRefundResult(ctx context.Context, order refund.RefundOrder) (refund.Result, error) {
+	directive, present, err := tm.refundInitiationDirective(ctx, order)
+	if err != nil {
+		return "", err
+	}
+	if !present || directive == testcontrol.DirectiveSucceeded {
+		return refund.ResultSucceeded, nil
+	}
+	if directive == testcontrol.DirectiveFailed {
+		return refund.ResultFailed, nil
+	}
+	return "", refund.ErrUnavailable
+}
+
+func (tm *TestMode) observeRefundVerification(ctx context.Context, id refund.RefundOrderID) error {
+	return tm.client.RefundVerification(ctx, string(id))
+}
+
+// refundVerificationDirective is the one v3 read-only verification control
+// call. It also returns the optional injected evidence directive bound to this
+// exact call; a normal verification carries none.
+func (tm *TestMode) refundVerificationDirective(ctx context.Context, order refund.RefundOrder) (testcontrol.Directive, bool, error) {
+	if !tm.refundControlEnabled() {
+		return "", false, refund.ErrUnavailable
+	}
+	call, err := tm.client.RefundVerificationCall(ctx, string(order.ID))
+	if err != nil {
+		return "", false, refund.ErrUnavailable
+	}
+	directive, present := call.Directive()
+	return directive, present, nil
+}
+
+// observeRefundVerificationProbe records the v3-only boundary immediately
+// before the read-only Mock verification. The account is the Hub refund UUID;
+// this is never a Mock call and does not affect refund verification counts.
+func (tm *TestMode) observeRefundVerificationProbe(ctx context.Context, order refund.RefundOrder) error {
+	if !tm.refundControlEnabled() {
+		return refund.ErrUnavailable
+	}
+	return tm.client.RefundReachUntil(ctx, testcontrol.PointRefundVerifying, string(order.ID))
+}
+
+func (tm *TestMode) refundStage(point testcontrol.Point) func(context.Context, refund.RefundOrderID) error {
+	return func(ctx context.Context, id refund.RefundOrderID) error {
+		err := tm.client.RefundReach(ctx, point, string(id))
+		if errors.Is(err, testcontrol.ErrRollbackHidden) {
+			return refund.ErrHideRollbackReceipt
+		}
+		return err
+	}
 }
 
 // Seal closes the private observer window. A disabled or nil TestMode returns
@@ -259,7 +335,7 @@ func (control *testModeMockControl) QueryEntryResult(ctx context.Context, order 
 	if control == nil || control.client == nil {
 		return mock.QueryEntryOutcome{}, mock.ErrControlFault
 	}
-	if control.version != testcontrol.Version2 {
+	if control.version != testcontrol.Version2 && control.version != testcontrol.Version3 {
 		if err := control.client.Enter(ctx, testcontrol.KindQuery, string(order)); err != nil {
 			return mock.QueryEntryOutcome{}, mock.ErrControlFault
 		}

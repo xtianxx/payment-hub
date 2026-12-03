@@ -95,7 +95,8 @@ func processSessionIdentity(p *Process) (string, string, uint64, bool) {
 }
 
 // ControlledTerminationBinding is the frozen held-point identity captured
-// before the controlled process termination.
+// before the controlled process termination. OrderID is the original payment
+// UUID for legacy points and the Hub refund UUID for v3 refund points.
 type ControlledTerminationBinding struct {
 	RunID       string
 	Epoch       string
@@ -239,7 +240,15 @@ func unixPeerPID(conn net.Conn) (int, error) {
 }
 
 func observerValidControlledPoint(point testcontrol.Point) bool {
-	return point == testcontrol.PointRegistered || point == testcontrol.PointMockCommitted
+	switch point {
+	case testcontrol.PointRegistered, testcontrol.PointMockCommitted,
+		testcontrol.PointRefundRegistering, testcontrol.PointRefundRegistered,
+		testcontrol.PointRefundMockSaving, testcontrol.PointRefundMockCommitted,
+		testcontrol.PointRefundConfirming, testcontrol.PointRefundConfirmed:
+		return true
+	default:
+		return false
+	}
 }
 
 // Terminate consumes the real terminal proof and ends only the bound held
@@ -318,6 +327,10 @@ func (c *ControlledTermination) Terminate(proof ProcessTerminalProof) (Controlle
 			prefix.Payment++
 		case testcontrol.KindQuery:
 			prefix.Query++
+		case testcontrol.KindRefundInitiation:
+			prefix.RefundInitiation++
+		case testcontrol.KindRefundVerification:
+			prefix.RefundVerification++
 		}
 	}
 	c.done = true

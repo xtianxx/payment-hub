@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -118,6 +119,8 @@ type artifactLog struct {
 	ResultAfter    string `json:"result_after,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 	ErrorKind      string `json:"error_kind,omitempty"`
+	RefundID       string `json:"refund_id,omitempty"`
+	RefundIssue    string `json:"refund_issue,omitempty"`
 	Generation     uint64 `json:"generation"`
 	Stream         string `json:"stream"`
 }
@@ -700,6 +703,38 @@ func (a *Artifacts) addLog(log artifactLog) error {
 	return nil
 }
 
+// WaitRefundIssue waits until the sanitized refund-issue log line for one
+// generation and Hub refund ID has been parsed, or ctx ends. It is a
+// test-only evidence wait: it never exposes raw log content and never infers
+// success from a client transport error.
+func (a *Artifacts) WaitRefundIssue(ctx context.Context, generation uint64, refundID, issue string) error {
+	if a == nil || ctx == nil {
+		return ErrArtifacts
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		a.mu.Lock()
+		found := false
+		for index := range a.logs {
+			log := a.logs[index]
+			if log.Generation == generation && log.RefundID == refundID && log.RefundIssue == issue {
+				found = true
+				break
+			}
+		}
+		a.mu.Unlock()
+		if found {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (a *Artifacts) RecordHTTP(observation HTTPObservation) error {
 	if a == nil {
 		return ErrArtifacts
@@ -1049,6 +1084,7 @@ func parseLogLine(line []byte) (artifactLog, error) {
 		"request_id": true, "client_id": true, "business_order_no": true,
 		"payment_order_id": true, "result_before": true, "result_after": true,
 		"reason": true, "error_kind": true,
+		"refund_id": true, "refund_issue": true,
 	}
 	for key := range fields {
 		if !allowed[key] {
@@ -1071,6 +1107,31 @@ func parseLogLine(line []byte) (artifactLog, error) {
 	if err != nil || !validLogStage(stage) {
 		return artifactLog{}, errors.New("invalid log stage")
 	}
+
+	// Refund stages carry only the shared envelope plus refund-specific
+	// associations. A refund stage must not carry any client, order, payment, or
+	// result field, even if that field is empty. Non-refund stages, including
+	// unknown, keep their original shape and must not carry refund fields.
+	// Production refund logging always supplies one of the four refund stages;
+	// unknown plus refund fields is not a reachable real-wiring combination, so
+	// the old unknown-stage contract stays strict.
+	if isRefundLogStage(stage) {
+		for _, field := range []string{
+			"client_id", "business_order_no", "payment_order_id",
+			"result_before", "result_after",
+		} {
+			if _, present := fields[field]; present {
+				return artifactLog{}, errors.New("refund log has a non-refund field")
+			}
+		}
+	} else {
+		for _, field := range []string{"refund_id", "refund_issue"} {
+			if _, present := fields[field]; present {
+				return artifactLog{}, errors.New("non-refund log has a refund field")
+			}
+		}
+	}
+
 	requestID, err := decodeLogString(fields, "request_id", false)
 	if err != nil || (requestID != "" && !observerValidUUIDv4(requestID)) {
 		return artifactLog{}, errors.New("invalid log request id")
@@ -1103,6 +1164,20 @@ func parseLogLine(line []byte) (artifactLog, error) {
 	if err != nil || !validLogErrorKind(errorKind) {
 		return artifactLog{}, errors.New("invalid log error kind")
 	}
+	refundID, err := decodeLogString(fields, "refund_id", false)
+	if err != nil {
+		return artifactLog{}, errors.New("invalid log refund id")
+	}
+	if _, present := fields["refund_id"]; present && !observerValidUUIDv4(refundID) {
+		return artifactLog{}, errors.New("invalid log refund id")
+	}
+	refundIssue, err := decodeLogString(fields, "refund_issue", false)
+	if err != nil {
+		return artifactLog{}, errors.New("invalid log refund issue")
+	}
+	if _, present := fields["refund_issue"]; present && !validRefundIssue(refundIssue) {
+		return artifactLog{}, errors.New("invalid log refund issue")
+	}
 	return artifactLog{
 		Time:           timeValue,
 		Level:          level,
@@ -1114,6 +1189,8 @@ func parseLogLine(line []byte) (artifactLog, error) {
 		ResultAfter:    resultAfter,
 		Reason:         reason,
 		ErrorKind:      errorKind,
+		RefundID:       refundID,
+		RefundIssue:    refundIssue,
 	}, nil
 }
 
@@ -1211,6 +1288,27 @@ func validLogEvent(value string) bool {
 func validLogStage(value string) bool {
 	switch value {
 	case "entry", "payment", "query", "persistence", "response", "shutdown", "unknown":
+		return true
+	default:
+		return isRefundLogStage(value)
+	}
+}
+
+func isRefundLogStage(value string) bool {
+	switch value {
+	case "refund_registration", "refund_mock", "refund_confirmation", "refund_query":
+		return true
+	default:
+		return false
+	}
+}
+
+func validRefundIssue(value string) bool {
+	switch value {
+	case "REFUND_REGISTRATION_INDETERMINATE",
+		"MOCK_REFUND_UNAVAILABLE",
+		"MOCK_REFUND_RESULT_INVALID",
+		"REFUND_CONFIRMATION_UNAVAILABLE":
 		return true
 	default:
 		return false

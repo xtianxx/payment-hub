@@ -319,6 +319,22 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 			return ErrStartup
 		}
 	}
+	if deps.newRefundBusiness != nil {
+		service, err := deps.newRefundBusiness(workCtx, db, testMode)
+		if err != nil || !validBusinessPort(service) {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), ErrStartup)
+			return ErrStartup
+		}
+		gated := &gatedRefundService{
+			gate:       gate,
+			service:    service,
+			failureLog: newBoundedRefundFailureLogger(logger.logger),
+		}
+		if err := httpapi.RegisterRefundRoutes(router, authConfig, gated, gated); err != nil {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), err)
+			return ErrStartup
+		}
+	}
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: limits.read,

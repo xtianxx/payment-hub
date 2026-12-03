@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"reflect"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,6 +13,8 @@ import (
 	"payment-hub/internal/notification"
 	"payment-hub/internal/payment"
 	"payment-hub/internal/postgres"
+	"payment-hub/internal/refund"
+	"payment-hub/internal/testcontrol"
 )
 
 // notificationRunner is the app-private lifecycle port for the background
@@ -177,4 +180,170 @@ func (service *gatedPaymentService) Query(ctx context.Context, requestID payment
 	}
 	defer done()
 	return service.query.Query(ctx, requestID, input)
+}
+
+type refundBusinessPort interface {
+	Submit(context.Context, payment.RequestID, refund.SubmitInput) (refund.SubmitResult, error)
+	Query(context.Context, payment.RequestID, refund.QueryInput) (refund.QueryResult, error)
+}
+
+// refundFailureSink receives only the fixed refund-failure log record. The
+// production sink is bounded and best effort; a nil sink is a no-op.
+type refundFailureSink interface {
+	LogRefundFailure(RefundLogRecord)
+}
+
+type gatedRefundService struct {
+	gate       *readyGate
+	service    refundBusinessPort
+	failureLog refundFailureSink
+}
+
+func productionNewRefundBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode) (refundBusinessPort, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, ErrStartup
+	}
+	pool, err := businessPool(db)
+	if err != nil {
+		return nil, err
+	}
+	store := postgres.NewRefundStore(pool)
+	var channel refund.Mock = mock.NewRefundChannel(pool, nil)
+	if testMode.refundControlEnabled() {
+		store = store.WithHooks(postgres.RefundHooks{
+			BeforeRegistrationCommit: testMode.refundStage(testcontrol.PointRefundRegistering),
+			AfterRegistrationCommit:  testMode.refundStage(testcontrol.PointRefundRegistered),
+			BeforeConfirmationCommit: testMode.refundStage(testcontrol.PointRefundConfirming),
+			AfterConfirmationCommit:  testMode.refundStage(testcontrol.PointRefundConfirmed),
+		})
+		base := mock.NewRefundChannel(pool, chooseTestModeRefundResult).
+			WithCommitHooks(testMode.refundStage(testcontrol.PointRefundMockSaving),
+				testMode.refundStage(testcontrol.PointRefundMockCommitted))
+		channel = &testModeRefundMock{base: base, control: testMode}
+	}
+	service := refund.NewService(store, channel, ctx)
+	if testMode.refundControlEnabled() {
+		service = service.WithVerificationProbe(testMode.observeRefundVerificationProbe)
+	}
+	return service, nil
+}
+
+func (s *gatedRefundService) Submit(ctx context.Context, requestID payment.RequestID, input refund.SubmitInput) (refund.SubmitResult, error) {
+	done, admitted := s.gate.begin()
+	if !admitted {
+		s.recordRefundError(LogStageRefundRegistration, requestID, refund.ErrUnavailable)
+		return refund.SubmitResult{}, refund.ErrUnavailable
+	}
+	defer done()
+	result, err := s.service.Submit(ctx, requestID, input)
+	s.recordRefundSubmitFailure(requestID, result, err)
+	return result, err
+}
+
+func (s *gatedRefundService) Query(ctx context.Context, requestID payment.RequestID, input refund.QueryInput) (refund.QueryResult, error) {
+	done, admitted := s.gate.begin()
+	if !admitted {
+		s.recordRefundError(LogStageRefundQuery, requestID, refund.ErrUnavailable)
+		return refund.QueryResult{}, refund.ErrUnavailable
+	}
+	defer done()
+	result, err := s.service.Query(ctx, requestID, input)
+	s.recordRefundQueryFailure(requestID, result, err)
+	return result, err
+}
+
+func (s *gatedRefundService) recordRefundSubmitFailure(requestID payment.RequestID, result refund.SubmitResult, err error) {
+	if err != nil {
+		s.recordRefundError(LogStageRefundRegistration, requestID, err)
+		return
+	}
+	s.recordRefundIssues(requestID, result.Order, result.Issues)
+}
+
+func (s *gatedRefundService) recordRefundQueryFailure(requestID payment.RequestID, result refund.QueryResult, err error) {
+	if err != nil {
+		s.recordRefundError(LogStageRefundQuery, requestID, err)
+		return
+	}
+	s.recordRefundIssues(requestID, &result.Order, result.Issues)
+}
+
+func (s *gatedRefundService) recordRefundIssues(requestID payment.RequestID, order *refund.RefundOrder, issues []refund.Issue) {
+	if len(issues) == 0 {
+		return
+	}
+	var refundID refund.RefundOrderID
+	if order != nil {
+		refundID = order.ID
+	}
+	for _, issue := range issues {
+		stage, ok := refundIssueLogStage(issue)
+		if !ok {
+			continue
+		}
+		s.recordRefundFailure(RefundLogRecord{
+			Level:     LogLevelError,
+			Event:     LogEventRequest,
+			Stage:     stage,
+			RequestID: requestID,
+			RefundID:  refundID,
+			Issue:     issue,
+		})
+	}
+}
+
+func (s *gatedRefundService) recordRefundError(stage LogStage, requestID payment.RequestID, err error) {
+	reason, ok := refundFailureLogReason(err)
+	if !ok {
+		return
+	}
+	s.recordRefundFailure(RefundLogRecord{
+		Level:     LogLevelError,
+		Event:     LogEventRequest,
+		Stage:     stage,
+		RequestID: requestID,
+		Reason:    reason,
+	})
+}
+
+func (s *gatedRefundService) recordRefundFailure(record RefundLogRecord) {
+	if s == nil || s.failureLog == nil {
+		return
+	}
+	s.failureLog.LogRefundFailure(record)
+}
+
+func refundIssueLogStage(issue refund.Issue) (LogStage, bool) {
+	switch issue {
+	case refund.IssueRegistrationIndeterminate:
+		return LogStageRefundRegistration, true
+	case refund.IssueMockUnavailable, refund.IssueMockResultInvalid:
+		return LogStageRefundMock, true
+	case refund.IssueConfirmationUnavailable:
+		return LogStageRefundConfirmation, true
+	default:
+		return "", false
+	}
+}
+
+func refundFailureLogReason(err error) (LogReason, bool) {
+	switch {
+	case err == nil:
+		return "", false
+	case errors.Is(err, refund.ErrNotFound):
+		// Reliable 404 business rejection: the response already carries the
+		// contract error, so do not emit a refund-failure log.
+		return "", false
+	case errors.Is(err, context.DeadlineExceeded):
+		return LogReasonTimeout, true
+	case errors.Is(err, context.Canceled):
+		return LogReasonCanceled, true
+	case errors.Is(err, refund.ErrInvalidInput):
+		return LogReasonInvalidInput, true
+	case errors.Is(err, refund.ErrUnavailable),
+		errors.Is(err, refund.ErrConfirmationIndeterminate):
+		return LogReasonDependency, true
+	default:
+		return LogReasonInternal, true
+	}
 }

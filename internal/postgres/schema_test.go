@@ -495,10 +495,11 @@ func TestPaymentOrdersSchema(t *testing.T) {
 
 	t.Run("indexes", func(t *testing.T) {
 		indexes := loadIndexes(t, conn, "payment_orders")
-		requireIndexCount(t, "payment_orders", indexes, 3)
+		requireIndexCount(t, "payment_orders", indexes, 4)
 		requireIndex(t, "payment_orders", indexes, "id")
 		requireIndexAny(t, "payment_orders", indexes, []string{"client_id", "business_order_no"}, []string{"business_order_no", "client_id"})
 		requireIndex(t, "payment_orders", indexes, "mock_transaction_id")
+		requireIndex(t, "payment_orders", indexes, "client_id", "id", "amount", "currency")
 		requireNoDuplicateIndexes(t, "payment_orders", indexes)
 	})
 }

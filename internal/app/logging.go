@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"payment-hub/internal/payment"
+	"payment-hub/internal/refund"
 )
 
 // LogLevel is the closed set of runtime log severities.
@@ -45,6 +46,13 @@ const (
 	LogStageResponse    LogStage = "response"
 	LogStageShutdown    LogStage = "shutdown"
 	LogStageUnknown     LogStage = "unknown"
+
+	// Refund-specific stages. They reuse the fixed stage field so a refund
+	// failure stays distinguishable without adding a free-form attribute.
+	LogStageRefundRegistration LogStage = "refund_registration"
+	LogStageRefundMock         LogStage = "refund_mock"
+	LogStageRefundConfirmation LogStage = "refund_confirmation"
+	LogStageRefundQuery        LogStage = "refund_query"
 )
 
 // LogReason is the closed set of stable, sanitized reason categories.
@@ -89,10 +97,78 @@ type LogRecord struct {
 	Err             error
 }
 
+// RefundLogRecord is the fixed input to one refund-failure log line. It
+// deliberately has no client, original-payment, refund-order-number, request,
+// response, credential, DSN, or raw-error field. The only associations are the
+// validated request and Hub refund UUIDs; stage, reason, and issue are closed
+// categories and are normalized before output.
+type RefundLogRecord struct {
+	Level     LogLevel
+	Event     LogEvent
+	Stage     LogStage
+	RequestID payment.RequestID
+	RefundID  refund.RefundOrderID
+	Reason    LogReason
+	Issue     refund.Issue
+}
+
 // ErrLogWriteFailed reports that a log line could not be fully written. It is
 // deliberately independent of the underlying writer error so that raw error
 // text cannot leak through the returned value.
 var ErrLogWriteFailed = errors.New("log write failed")
+
+const (
+	// One in-flight write is enough for the failure path. The slot is held
+	// until the writer actually returns, so a stuck writer can pin at most this
+	// many goroutines; later refund logs are dropped rather than queued.
+	refundFailureLogSlots = 1
+)
+
+// boundedRefundFailureLogger is a best-effort, bounded-concurrency sink for
+// refund failure logs. It never waits for the writer. It shares the existing
+// Logger (and therefore its writer mutex) so JSON lines cannot interleave, but
+// it deliberately does not use runtimeLogger.blocked: a request-scoped log
+// failure cannot proactively suppress later startup or shutdown diagnostics.
+// A permanently stuck writer can still pin the single slot and one goroutine;
+// later refund logs are dropped. Because the writer is shared, a stuck write
+// can also delay other log paths, including lifecycle logs; those paths keep
+// their own bounded handling. Refund logging never changes a refund result or
+// budget.
+type boundedRefundFailureLogger struct {
+	logger *Logger
+	slots  chan struct{}
+}
+
+func newBoundedRefundFailureLogger(logger *Logger) *boundedRefundFailureLogger {
+	if logger == nil {
+		return nil
+	}
+	return &boundedRefundFailureLogger{
+		logger: logger,
+		slots:  make(chan struct{}, refundFailureLogSlots),
+	}
+}
+
+// LogRefundFailure returns immediately. It acquires the single slot without
+// blocking; if the slot is already held, the record is dropped. The slot is
+// released only when the actual write returns, so a stuck writer cannot cause
+// more than one outstanding refund-log goroutine.
+func (l *boundedRefundFailureLogger) LogRefundFailure(record RefundLogRecord) {
+	if l == nil || l.logger == nil || l.slots == nil {
+		return
+	}
+
+	select {
+	case l.slots <- struct{}{}:
+	default:
+		return
+	}
+
+	go func() {
+		defer func() { <-l.slots }()
+		_ = l.logger.LogRefundFailure(record)
+	}()
+}
 
 // Logger writes newline-delimited JSON objects to one injected writer. It is
 // safe for concurrent use and serializes access to the writer itself. A nil
@@ -124,6 +200,8 @@ type logEntry struct {
 	ResultAfter     string `json:"result_after,omitempty"`
 	Reason          string `json:"reason,omitempty"`
 	ErrorKind       string `json:"error_kind,omitempty"`
+	RefundID        string `json:"refund_id,omitempty"`
+	RefundIssue     string `json:"refund_issue,omitempty"`
 }
 
 // Log writes one UTC JSON object followed by a newline. Unknown or invalid
@@ -167,6 +245,50 @@ func (l *Logger) Log(record LogRecord) error {
 		entry.ErrorKind = classifyLogError(record.Err)
 	}
 
+	return l.write(entry)
+}
+
+// LogRefundFailure writes one refund-failure event using only the fixed refund
+// whitelist. A known request ID and Hub refund UUID are emitted only when they
+// pass the shared UUIDv4 validation. Invalid stages and reasons become fixed
+// fallback categories; an unknown business issue is omitted. App wiring must
+// pass one of the LogStageRefund* values: an unknown stage is intentionally not
+// accepted together with refund fields by the runtime harness. No client,
+// original-payment, refund-order-number, credential, DSN, request/response, or
+// raw-error value can enter through this method. The returned error reports
+// only the log write; it must never be used to derive or change a refund
+// result.
+func (l *Logger) LogRefundFailure(record RefundLogRecord) error {
+	if l == nil || l.writer == nil {
+		return ErrLogWriteFailed
+	}
+
+	entry := logEntry{
+		Time:  time.Now().UTC().Format(time.RFC3339Nano),
+		Level: normalizeLogLevel(record.Level),
+		Event: normalizeLogEvent(record.Event),
+		Stage: normalizeRefundLogStage(record.Stage),
+	}
+
+	if record.RequestID != "" && payment.ValidateUUIDv4(string(record.RequestID)) == nil {
+		entry.RequestID = string(record.RequestID)
+	}
+	if record.RefundID != "" && refund.ValidateRefundOrderID(record.RefundID) == nil {
+		entry.RefundID = string(record.RefundID)
+	}
+	if record.Reason != "" {
+		entry.Reason = normalizeLogReason(record.Reason)
+	}
+	if record.Issue != "" {
+		if issue, ok := normalizeRefundIssue(record.Issue); ok {
+			entry.RefundIssue = issue
+		}
+	}
+
+	return l.write(entry)
+}
+
+func (l *Logger) write(entry logEntry) error {
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return ErrLogWriteFailed
@@ -203,10 +325,32 @@ func normalizeLogEvent(event LogEvent) string {
 
 func normalizeLogStage(stage LogStage) string {
 	switch stage {
-	case LogStageEntry, LogStagePayment, LogStageQuery, LogStagePersistence, LogStageResponse, LogStageShutdown:
+	case LogStageEntry, LogStagePayment, LogStageQuery, LogStagePersistence, LogStageResponse, LogStageShutdown,
+		LogStageRefundRegistration, LogStageRefundMock, LogStageRefundConfirmation, LogStageRefundQuery:
 		return string(stage)
 	default:
 		return string(LogStageUnknown)
+	}
+}
+
+func normalizeRefundLogStage(stage LogStage) string {
+	switch stage {
+	case LogStageRefundRegistration, LogStageRefundMock, LogStageRefundConfirmation, LogStageRefundQuery:
+		return string(stage)
+	default:
+		return string(LogStageUnknown)
+	}
+}
+
+func normalizeRefundIssue(issue refund.Issue) (string, bool) {
+	switch issue {
+	case refund.IssueRegistrationIndeterminate,
+		refund.IssueMockUnavailable,
+		refund.IssueMockResultInvalid,
+		refund.IssueConfirmationUnavailable:
+		return string(issue), true
+	default:
+		return "", false
 	}
 }
 
