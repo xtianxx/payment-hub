@@ -4,7 +4,7 @@
 
 ## 1. 准备一对本地镜像
 
-从仓库根目录执行。需要 Bash、本地 Docker/Compose、`curl` 7.71 或更新版本、`jq`、`openssl` 和一个空闲回环 HTTP 端口。准备与当前代码匹配、已完成本地验收的 `linux/amd64` 应用和迁移镜像。若还没有，按[退款验证指南第 6 步](../specs/004-mock-full-refund/quickstart.md#准备和运行)构建。先确认同轮 `validation/*/images.json` 的 `result` 和 `cleanup.result` 都是 `pass`，再使用该轮产物根目录的 `build-record.json`（指南示例为 `$root/images/artifacts/build-record.json`）。单有构建记录不算验收通过。PostgreSQL 使用 Compose 文件固定的镜像。
+从仓库根目录执行。需要 Bash、本地 Docker/Compose、GNU `timeout`、`curl` 7.71 或更新版本、`jq`、`openssl` 和一个空闲回环 HTTP 端口。准备与当前代码匹配、已完成本地验收的 `linux/amd64` 应用和迁移镜像。若还没有，按[退款验证指南第 6 步](../specs/004-mock-full-refund/quickstart.md#准备和运行)构建。先确认同轮 `validation/*/images.json` 的 `result` 和 `cleanup.result` 都是 `pass`，再使用该轮产物根目录的 `build-record.json`（指南示例为 `$root/images/artifacts/build-record.json`）。单有构建记录不算验收通过。PostgreSQL 使用 Compose 文件固定的镜像。
 
 ```bash
 record=/absolute/path/to/build-record.json
@@ -18,12 +18,12 @@ use_demo_images() {
   actual_app="$(docker image inspect --format '{{.Id}}' "$app")" || return 1
   actual_migrate="$(docker image inspect --format '{{.Id}}' "$migrate")" || return 1
   [ "$actual_app" = "$app_id" ] && [ "$actual_migrate" = "$migrate_id" ] || return 1
-  export PAYMENT_HUB_APP_IMAGE="$app" PAYMENT_HUB_MIGRATE_IMAGE="$migrate"
+  export PAYMENT_HUB_APP_IMAGE="$app_id" PAYMENT_HUB_MIGRATE_IMAGE="$migrate_id"
 }
 use_demo_images
 ```
 
-核对失败就停止，不用旧镜像或可变标签替代。下面是一个完整 Bash 块；不要开 `set -x`。它生成本轮的随机模拟凭据、新 Compose 项目和新卷，只在回环地址开放业务端口。默认 `18080`，被占用时预先设置 `DEMO_HTTP_PORT`。本轮退出时会尝试清除**该临时项目**的容器、网络和卷；不要把清理命令指向其他项目或共享环境。
+核对失败就停止。Compose 使用通过核对的镜像 ID，不会因标签被重新指向而改用其他镜像。下面是一个完整 Bash 块；不要开 `set -x`。它生成本轮的随机模拟凭据、新 Compose 项目和新卷，只在回环地址开放业务端口。默认 `18080`，被占用时预先设置 `DEMO_HTTP_PORT`。本轮退出时会尝试清除**该临时项目**的容器、网络和卷；不要把清理命令指向其他项目或共享环境。
 
 ## 2. 启动、迁移并走完 HTTP 闭环
 
@@ -35,6 +35,7 @@ use_demo_images
   : "${PAYMENT_HUB_MIGRATE_IMAGE:?先核对迁移镜像}"
   run="$(openssl rand -hex 8)"
   project="payment-hub-refund-demo-$run"
+  migration_container="$project-migrate"
   export COMPOSE_PROJECT_NAME="$project"
   export PAYMENT_HUB_POSTGRES_DB=refund_demo PAYMENT_HUB_POSTGRES_USER=refund_demo
   export PAYMENT_HUB_POSTGRES_PASSWORD="$(openssl rand -hex 24)"
@@ -46,13 +47,24 @@ use_demo_images
   # Compose 解析整个叠加文件；这些仅用于插值，不启用 app-test。
   export PAYMENT_HUB_TEST_UID="$(id -u)" PAYMENT_HUB_TEST_GID="$(id -g)"
   export PAYMENT_HUB_TEST_SOCKET_DIR="$scratch"
-  dc() {
-    docker compose --env-file /dev/null -p "$project" \
-      -f deploy/compose.yaml -f deploy/compose.app.yaml "$@"
-  }
+  compose=(docker compose --env-file /dev/null -p "$project"
+    -f deploy/compose.yaml -f deploy/compose.app.yaml)
+  dc() { "${compose[@]}" "$@"; }
   cleanup() {
-    rc=$?
-    if ! dc --profile app down --volumes; then
+    local rc=$? migration_id cleanup_failed=0
+    # 客户端超时后，--rm 未必来得及删除一次性迁移容器。
+    if ! migration_id="$(timeout --kill-after=5s 15s docker ps -aq \
+      --filter "name=^/${migration_container}$" \
+      --filter "label=com.docker.compose.project=$project" \
+      --filter 'label=com.docker.compose.service=migrate')"; then
+      cleanup_failed=1
+    elif [ -n "$migration_id" ]; then
+      timeout --kill-after=5s 15s docker rm -f "$migration_id" || cleanup_failed=1
+    fi
+    if ! timeout --kill-after=5s 60s "${compose[@]}" --profile app --profile migrate down --volumes; then
+      cleanup_failed=1
+    fi
+    if [ "$cleanup_failed" = 1 ]; then
       printf '清理失败，请核对临时项目 %s\n' "$project" >&2
       rc=1
     fi
@@ -63,7 +75,8 @@ use_demo_images
   trap cleanup EXIT
   printf '临时项目：%s\n' "$project"
   dc up -d --wait --wait-timeout 90 postgres
-  dc run --rm --no-deps -T migrate up
+  timeout --kill-after=5s 75s "${compose[@]}" \
+    run --rm --no-deps --name "$migration_container" -T migrate up
   dc up -d app
   # 只重试就绪探测：容器已启动，但应用尚未监听时连接可能被重置。
   test "$(curl --noproxy '*' -sS --fail --retry 10 --retry-all-errors --retry-max-time 30 \
@@ -128,7 +141,7 @@ use_demo_images
 )
 ```
 
-迁移服务须退出 `0` 并输出 `"status":"ok"`；本版应用启动会检查迁移 1–5。演示退出 `0` 且看到上述各行才算当轮通过。`201` 仅表示新登记，是否退款成功要看 `refund.result`；发起端不传退款金额，示例的 100 分来自原支付。HTTP 复用同一个退款 ID 证明调用方看到的是同一笔退款，不能单独证明底层只产生了一次退款效果。
+迁移服务须退出 `0` 并输出 `"status":"ok"`；本版应用启动会检查迁移 1–5。若迁移超时，演示不启动应用，退出处理会尝试回收本轮的一次性容器及其所属项目资源。演示退出 `0` 且看到上述各行才算当轮通过。`201` 仅表示新登记，是否退款成功要看 `refund.result`；发起端不传退款金额，示例的 100 分来自原支付。HTTP 复用同一个退款 ID 证明调用方看到的是同一笔退款，不能单独证明底层只产生了一次退款效果。
 
 ## 3. 验收并发防重与结果不明
 
