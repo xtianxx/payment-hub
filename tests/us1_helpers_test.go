@@ -187,6 +187,34 @@ func us1IsolatedTempDir(t *testing.T) string {
 	return us1RealDirectory(t, "TMPDIR", os.TempDir())
 }
 
+var (
+	us1ApplicationBuildMu     sync.Mutex
+	us1ApplicationBuildDir    string
+	us1ApplicationBuildKey    string
+	us1ApplicationBuildBinary string
+)
+
+// TestMain removes the process-wide application fixture directory after
+// m.Run, keeps the original exit code, and fails closed with a fixed message
+// if cleanup fails. A -timeout abort or SIGKILL skips it, like t.TempDir.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if dir := us1ApplicationBuildDir; dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			_, _ = io.WriteString(os.Stderr, "US1 application fixture cleanup failed\n")
+			if code == 0 {
+				code = 1
+			}
+		}
+	}
+	os.Exit(code)
+}
+
+// us1BuildApplication returns the current Hub application binary for one test.
+// The gate keeps the source manifest fixed for the integration run, so one
+// successful build can serve every same-input consumer in this process;
+// different inputs keep the original per-test build path. The report's build
+// command still means the current source built the scenario's binary.
 func us1BuildApplication(t *testing.T, repoRoot string) string {
 	t.Helper()
 	if runtime.Version() != "go1.27.4" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
@@ -200,12 +228,62 @@ func us1BuildApplication(t *testing.T, repoRoot string) string {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		t.Fatal("US1 Go tool is unavailable")
 	}
+	env := us1BuildEnvironment(t)
+	key := strings.Join(append([]string{repoRoot, goTool}, env...), "\x00")
+
+	us1ApplicationBuildMu.Lock()
+	defer us1ApplicationBuildMu.Unlock()
+	if us1ApplicationBuildBinary != "" {
+		if us1ApplicationBuildKey == key {
+			us1RequireSharedApplication(t, us1ApplicationBuildBinary)
+			return us1ApplicationBuildBinary
+		}
+		return us1BuildApplicationPerTest(t, repoRoot, goTool, env)
+	}
+	if us1ApplicationBuildDir == "" {
+		dir, err := os.MkdirTemp("", "payment-hub-us1-app-")
+		if err != nil {
+			return us1BuildApplicationPerTest(t, repoRoot, goTool, env)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			return us1BuildApplicationPerTest(t, repoRoot, goTool, env)
+		}
+		us1ApplicationBuildDir = dir
+	}
+	binary := filepath.Join(us1ApplicationBuildDir, "payment-hub")
+	us1BuildApplicationTo(t, binary, repoRoot, goTool, env)
+	if err := os.Chmod(binary, 0o500); err != nil {
+		t.Fatal("US1 application build output is unavailable")
+	}
+	us1RequireSharedApplication(t, binary)
+	us1ApplicationBuildKey = key
+	us1ApplicationBuildBinary = binary
+	return binary
+}
+
+func us1RequireSharedApplication(t *testing.T, binary string) {
+	t.Helper()
+	info, err := os.Lstat(binary)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o500 {
+		t.Fatal("US1 application build output is unavailable")
+	}
+}
+
+func us1BuildApplicationPerTest(t *testing.T, repoRoot, goTool string, env []string) string {
+	t.Helper()
 	binary := filepath.Join(t.TempDir(), "payment-hub")
+	us1BuildApplicationTo(t, binary, repoRoot, goTool, env)
+	return binary
+}
+
+func us1BuildApplicationTo(t *testing.T, binary, repoRoot, goTool string, env []string) {
+	t.Helper()
 	buildCtx, cancelBuild := context.WithTimeout(context.Background(), us1BuildBudget)
 	defer cancelBuild()
 	command := exec.CommandContext(buildCtx, goTool, "build", "-mod=readonly", "-o", binary, "./"+us1ApplicationDir)
 	command.Dir = repoRoot
-	command.Env = us1BuildEnvironment(t)
+	command.Env = env
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.WaitDelay = 3 * time.Second
 	command.Cancel = func() error {
@@ -230,11 +308,10 @@ func us1BuildApplication(t *testing.T, repoRoot string) string {
 		}
 		t.Fatal("US1 application build could not start")
 	}
-	info, err = os.Stat(binary)
+	info, err := os.Stat(binary)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		t.Fatal("US1 application build output is unavailable")
 	}
-	return binary
 }
 
 func us1BuildEnvironment(t *testing.T) []string {
