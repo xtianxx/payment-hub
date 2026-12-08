@@ -25,6 +25,8 @@ import (
 	"payment-hub/tests/harness"
 )
 
+const refundOrdinaryMigrationVersion = 6
+
 type refundFixture struct {
 	pool             *pgxpool.Pool
 	dsn              string
@@ -33,8 +35,9 @@ type refundFixture struct {
 	unknownA         string
 }
 
-// Each test owns its payment identities. All committed facts stay available
-// until the launcher removes the entire dedicated refund database.
+// Each test owns its payment identities. The launcher retains committed rows
+// until it removes the dedicated database; cleanup only retires the fixture's
+// pending notification rows so another test's worker cannot select them.
 func newRefundFixture(t *testing.T) refundFixture {
 	t.Helper()
 	pool := harness.OpenRefundPostgresPool(t)
@@ -42,12 +45,50 @@ func newRefundFixture(t *testing.T) refundFixture {
 	if err != nil {
 		t.Fatal("refund integration: cannot construct restricted Hub database URL")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), us1RequestBudget)
+	var version int64
+	err = pool.QueryRow(ctx, `
+		SELECT coalesce(max(version_id), 0) FROM goose_db_version WHERE is_applied
+	`).Scan(&version)
+	cancel()
+	if err != nil {
+		t.Fatalf("refund integration: ordinary migration version read failed (%s)", us1SQLState(err))
+	}
+	if version != refundOrdinaryMigrationVersion {
+		t.Fatalf("refund integration: ordinary refund database is at migration %d want %d",
+			version, refundOrdinaryMigrationVersion)
+	}
+
+	// The fixture's restricted login is the same runtime boundary used by the
+	// Hub. Refuse to run refund scenarios if the notification outbox grants are
+	// absent or broader than the delivered progress columns.
+	ctx, cancel = context.WithTimeout(context.Background(), us1RequestBudget)
+	var notificationSelect, notificationInsert, notificationProgressUpdate bool
+	var notificationIdentityUpdate, notificationDelete bool
+	err = pool.QueryRow(ctx, `
+		SELECT has_table_privilege(current_user, 'refund_notifications', 'SELECT'),
+		       has_table_privilege(current_user, 'refund_notifications', 'INSERT'),
+		       has_column_privilege(current_user, 'refund_notifications', 'updated_at', 'UPDATE'),
+		       has_column_privilege(current_user, 'refund_notifications', 'refund_id', 'UPDATE'),
+		       has_table_privilege(current_user, 'refund_notifications', 'DELETE')
+	`).Scan(&notificationSelect, &notificationInsert, &notificationProgressUpdate,
+		&notificationIdentityUpdate, &notificationDelete)
+	cancel()
+	if err != nil {
+		t.Fatalf("refund integration: notification privilege read failed (%s)", us1SQLState(err))
+	}
+	if !notificationSelect || !notificationInsert || !notificationProgressUpdate ||
+		notificationIdentityUpdate || notificationDelete {
+		t.Fatal("refund integration: restricted runtime notification privileges are not the approved boundary")
+	}
+
 	f := refundFixture{
 		pool:    pool,
 		dsn:     dsn,
 		clientA: us1UniqueClientID(t),
 		clientB: us1UniqueClientID(t),
 	}
+	harness.RetirePendingRefundNotificationFixtures(t, pool, f.clientA, f.clientB)
 	f.paidA = f.seedPayment(t, f.clientA, 100, payment.ResultSucceeded)
 	f.paidB = f.seedPayment(t, f.clientB, 100, payment.ResultSucceeded)
 	f.unknownA = f.seedPayment(t, f.clientA, 100, payment.ResultUnknown)
@@ -148,6 +189,60 @@ func (f refundFixture) readMockRefundFact(t *testing.T, refundID string) (mockRe
 		t.Fatalf("refund integration: read persisted Mock refund fact failed (%s)", us1SQLState(err))
 	}
 	return fact, true
+}
+
+// refundNotificationDBFact is the persisted delivery state read by the
+// notification scenarios. It deliberately excludes credentials, signatures and
+// message bodies; scenarios compare the event payload over HTTP separately.
+type refundNotificationDBFact struct {
+	id, refundID, paymentID, client, orderNo, result, status string
+	attemptCount                                             int16
+	nextAttemptAt                                            *time.Time
+	currentAttemptFinishedAt                                 *time.Time
+	currentAttemptConfirmed                                  *bool
+	lastFailure                                              *string
+	confirmedAt                                              *time.Time
+}
+
+const refundNotificationSelectSQL = `
+	SELECT id::text, refund_id::text, payment_order_id::text, client_id,
+	       refund_order_no, result, status, attempt_count, next_attempt_at,
+	       current_attempt_finished_at, current_attempt_confirmed, last_failure,
+	       confirmed_at
+	FROM refund_notifications
+`
+
+func (f refundFixture) readRefundNotification(t *testing.T, refundID string) (refundNotificationDBFact, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), us1RequestBudget)
+	defer cancel()
+	var fact refundNotificationDBFact
+	err := f.pool.QueryRow(ctx, refundNotificationSelectSQL+` WHERE refund_id = $1`, refundID).Scan(
+		&fact.id, &fact.refundID, &fact.paymentID, &fact.client, &fact.orderNo,
+		&fact.result, &fact.status, &fact.attemptCount, &fact.nextAttemptAt,
+		&fact.currentAttemptFinishedAt, &fact.currentAttemptConfirmed,
+		&fact.lastFailure, &fact.confirmedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return refundNotificationDBFact{}, false
+	}
+	if err != nil {
+		t.Fatalf("refund integration: read persisted refund notification failed (%s)", us1SQLState(err))
+	}
+	return fact, true
+}
+
+func (f refundFixture) countRefundNotifications(t *testing.T, refundID string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), us1RequestBudget)
+	defer cancel()
+	var count int
+	if err := f.pool.QueryRow(ctx,
+		`SELECT count(*) FROM refund_notifications WHERE refund_id = $1`, refundID,
+	).Scan(&count); err != nil {
+		t.Fatalf("refund integration: count persisted refund notifications failed (%s)", us1SQLState(err))
+	}
+	return count
 }
 
 func (f refundFixture) countRefundFacts(t *testing.T, paymentID string) (registered, effects int) {

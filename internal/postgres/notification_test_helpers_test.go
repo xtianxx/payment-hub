@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,10 +20,15 @@ import (
 
 const notificationTestBudget = 5 * time.Second
 
+// notificationTestTransactionBudget mirrors the production 2s registration and
+// finish database budget; the helper cannot import the unexported constant.
+const notificationTestTransactionBudget = 2 * time.Second
+
 var (
 	errNotificationTestCommitUnknown  = errors.New("notification test commit reply unknown")
 	errNotificationTestCommitRollback = errors.New("notification test commit rollback")
 	errNotificationTestInsertFault    = errors.New("notification test outbox insert fault")
+	errNotificationTestReplyWait      = errors.New("notification test commit reply wait exceeded")
 )
 
 type notificationTestRow struct {
@@ -136,12 +142,23 @@ func notificationTestRequireTime(t *testing.T, label string, got *time.Time, wan
 }
 
 // notificationTestDB is a narrow real-pool wrapper with explicit commit and
-// SQL faults. It never changes the migrated schema.
+// SQL faults. It never changes the migrated schema. The two reply-loss modes
+// perform the real COMMIT or ROLLBACK on an independent context, then withhold
+// the reply until the caller's transaction context is done, so the store must
+// read the actual database state back with a fresh bounded context.
 type notificationTestDB struct {
 	pool                   *pgxpool.Pool
 	commitUnknown          bool
 	commitRollback         bool
+	commitReplyAfterCtx    bool
+	rollbackReplyAfterCtx  bool
 	failNotificationInsert bool
+
+	mu             sync.Mutex
+	readbackSeen   bool
+	readbackCtxErr error
+	readbackCtxEnd time.Time
+	readbackBound  bool
 }
 
 func (db *notificationTestDB) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
@@ -153,7 +170,39 @@ func (db *notificationTestDB) BeginTx(ctx context.Context, opts pgx.TxOptions) (
 }
 
 func (db *notificationTestDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	// Observation exists only for the delayed-reply regression; the shared
+	// payment fixtures keep their original behavior.
+	if db.commitReplyAfterCtx || db.rollbackReplyAfterCtx {
+		db.mu.Lock()
+		db.readbackSeen = true
+		db.readbackCtxErr = ctx.Err()
+		db.readbackCtxEnd, db.readbackBound = ctx.Deadline()
+		db.mu.Unlock()
+	}
 	return db.pool.QueryRow(ctx, sql, args...)
+}
+
+// requireReadbackContext fails when no read-back query was observed, the
+// read-back was handed a context that had already failed or was not bounded,
+// or its deadline is not exactly the operation's total budget deadline.
+func (db *notificationTestDB) requireReadbackContext(t *testing.T, wantDeadline time.Time) {
+	t.Helper()
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if !db.readbackSeen {
+		t.Fatal("commit read-back was not attempted")
+	}
+	if db.readbackCtxErr != nil {
+		t.Fatalf("commit read-back received an already-failed context: %v", db.readbackCtxErr)
+	}
+	if !db.readbackBound {
+		t.Fatal("commit read-back context is not bounded")
+	}
+	if !db.readbackCtxEnd.Equal(wantDeadline) {
+		t.Fatalf("commit read-back deadline %s does not match the operation budget deadline %s",
+			db.readbackCtxEnd.UTC().Format(time.RFC3339Nano),
+			wantDeadline.UTC().Format(time.RFC3339Nano))
+	}
 }
 
 type notificationTestTx struct {
@@ -175,12 +224,40 @@ func (tx *notificationTestTx) Commit(ctx context.Context) error {
 			return err
 		}
 		return errNotificationTestCommitUnknown
+	case tx.db.commitReplyAfterCtx:
+		// The independent context keeps only this injected server-side commit
+		// outside the caller's transaction deadline; the reply is still held
+		// until that caller transaction context is done.
+		independentCtx, cancel := context.WithTimeout(context.Background(), notificationTestBudget)
+		defer cancel()
+		if err := tx.Tx.Commit(independentCtx); err != nil {
+			return err
+		}
+		return notificationTestAwaitReplyDeadline(ctx)
+	case tx.db.rollbackReplyAfterCtx:
+		independentCtx, cancel := context.WithTimeout(context.Background(), notificationTestBudget)
+		defer cancel()
+		// Only a real successful rollback is accepted as the injected
+		// no-commit evidence; ErrTxClosed is not treated as a rollback.
+		if err := tx.Tx.Rollback(independentCtx); err != nil {
+			return err
+		}
+		return notificationTestAwaitReplyDeadline(ctx)
 	case tx.db.commitRollback:
-		if err := tx.Tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		if err := tx.Tx.Rollback(ctx); err != nil {
 			return err
 		}
 		return errNotificationTestCommitRollback
 	default:
 		return tx.Tx.Commit(ctx)
+	}
+}
+
+func notificationTestAwaitReplyDeadline(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(notificationTestBudget):
+		return errNotificationTestReplyWait
 	}
 }

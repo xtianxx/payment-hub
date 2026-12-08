@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"payment-hub/internal/payment"
 	"payment-hub/internal/refund"
 )
 
@@ -36,10 +37,13 @@ const (
 // The UPDATE only matches UNKNOWN and carries the immutable identity in its
 // WHERE clause. The migration trigger independently requires a committed
 // same-ID/same-result Mock fact. An already confirmed row is read back without
-// any UPDATE. A SQL failure or an uncertain commit never returns the candidate
-// terminal result as saved; an uncertain commit returns
-// refund.ErrConfirmationIndeterminate and leaves resolution to the caller's
-// bounded read-back.
+// any UPDATE. On the single first-success update path, and only for an enabled
+// client, one refund notification outbox row is inserted into this same
+// transaction before the test-observation hook and COMMIT. An insert failure
+// rolls the candidate result back with it. A SQL failure or an uncertain commit
+// never returns the candidate terminal result as saved; an uncertain commit
+// returns refund.ErrConfirmationIndeterminate and leaves resolution to the
+// caller's bounded read-back.
 func (s *RefundStore) ConfirmRefund(ctx context.Context, order refund.RefundOrder, result refund.Result) (refund.RefundOrder, error) {
 	if s == nil || isNilDB(s.db) {
 		return refund.RefundOrder{}, refund.ErrUnavailable
@@ -154,8 +158,23 @@ func (s *RefundStore) ConfirmRefund(ctx context.Context, order refund.RefundOrde
 		return refund.RefundOrder{}, refund.ErrUnavailable
 	}
 
-	// The pre-commit observation runs only after the candidate UPDATE and its
-	// in-transaction re-read, immediately before COMMIT. An explicit rollback
+	// Only this actual UNKNOWN -> SUCCEEDED update path may create the durable
+	// notification fact. The row is inserted inside the confirmation
+	// transaction from the verified updated row; an insert failure must roll
+	// the candidate refund result back with it. The notification ID stays
+	// internal to this attempt and is not part of the API response.
+	if updated.Result == refund.ResultSucceeded &&
+		s.refundNotificationsEnabledFor(updated.ClientID) {
+		if err := insertRefundNotificationOutbox(
+			opCtx, tx, payment.NewUUIDv4(), updated, *updated.ConfirmedAt,
+		); err != nil {
+			return refund.RefundOrder{}, refund.ErrUnavailable
+		}
+	}
+
+	// The pre-commit observation runs only after the candidate UPDATE, its
+	// in-transaction re-read, and the optional outbox insert, immediately
+	// before COMMIT. An explicit rollback
 	// request can therefore actually undo the candidate; an ordinary error is
 	// still a definite precommit failure.
 	if s.hooks.BeforeConfirmationCommit != nil {

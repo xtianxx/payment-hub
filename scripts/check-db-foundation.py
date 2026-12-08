@@ -12,7 +12,7 @@ first-batch storage/mock core (order registration, observation atomic save,
 and mock transaction) paths, the next-batch order-lookup path, the US1
 real payment HTTP/byte-boundary/restart integration lane, the US2
 same-intent replay/conflict/concurrency/restart idempotency lane, and two
-run-owned refund databases (a restricted migration-1-5 runtime lane and a
+run-owned refund databases (a restricted migration-1-6 runtime lane and a
 management-owned migration-1-4 scenario lane) that are dropped and verified
 before the container is destroyed. It is not the T072 full check and does not
 claim payment HTTP beyond US1/US2, application image, full MVP, T077, or CD.
@@ -100,6 +100,7 @@ MIGRATION_SQL_NAMES = (
     "00003_create_result_handling_records.sql",
     "00004_create_payment_notifications.sql",
     "00005_create_refunds.sql",
+    "00006_create_refund_notifications.sql",
 )
 IMAGE_KEY_FILES = (
     "deploy/Dockerfile.migrate",
@@ -109,6 +110,7 @@ IMAGE_KEY_FILES = (
     "migrations/00003_create_result_handling_records.sql",
     "migrations/00004_create_payment_notifications.sql",
     "migrations/00005_create_refunds.sql",
+    "migrations/00006_create_refund_notifications.sql",
 )
 PACKAGES = ("internal/postgres", "internal/mock", "tests/harness", "tests")
 GO_TEST_PACKAGE_TIMEOUT_SECONDS = 120
@@ -222,6 +224,21 @@ for _name, _package in (
     ("TestRefundMigrationRecovery", "tests"),
 ):
     REQUIRED_TEST_PACKAGES[_name] = f"{EXPECTED_MODULE}/{_package}"
+# Refund notification roots are appended after the existing refund lanes so
+# the original payment-notification and refund concurrency/recovery entries
+# keep their order. Child-only helpers are never registered.
+for _name, _package in (
+    ("TestRefundNotificationSchema", "internal/postgres"),
+    ("TestRefundNotificationOutbox", "internal/postgres"),
+    ("TestRefundNotificationConfirmation", "internal/postgres"),
+    ("TestRefundNotificationAttempts", "internal/postgres"),
+    ("TestRefundNotificationInspect", "internal/postgres"),
+    ("TestRefundNotificationReceiverIntegration", "tests/harness"),
+    ("TestRefundNotificationResult", "tests"),
+    ("TestRefundNotificationRecovery", "tests"),
+    ("TestRefundNotificationDeliveryRecovery", "tests"),
+):
+    REQUIRED_TEST_PACKAGES[_name] = f"{EXPECTED_MODULE}/{_package}"
 EXPECTED_PACKAGE_PATHS = tuple(
     f"{EXPECTED_MODULE}/{name}" for name in PACKAGES
 )
@@ -231,7 +248,7 @@ MOCK_DB_PASSWORD = "payment-hub-test-db-mock-password-not-real"
 MOCK_CANARY = "db-foundation-canary-not-real"
 
 # Refund lanes own two run-scoped databases in the same isolated PostgreSQL
-# container. The ordinary lane is migrated to 1-5 and runs two Hub processes
+# container. The ordinary lane is migrated to 1-6 and runs two Hub processes
 # through a restricted login. The migration lane stays at 1-4 and is used by
 # T034 to prove incompatible-baseline and forward-recovery behavior. Its
 # runtime DSN is a restricted login on that same database; the management DSN
@@ -248,7 +265,7 @@ REFUND_MIGRATION_DATABASE_URL_ENV = (
 REFUND_MIGRATION_RUNTIME_DATABASE_URL_ENV = (
     "PAYMENT_HUB_REFUND_MIGRATION_TEST_RUNTIME_DATABASE_URL"
 )
-REFUND_ORDINARY_MIGRATION_VERSION = 5
+REFUND_ORDINARY_MIGRATION_VERSION = 6
 REFUND_MIGRATION_SCENARIO_VERSION = 4
 
 # T034 needs the real pre-refund application binary, not a source approximation
@@ -290,12 +307,19 @@ REFUND_RUNTIME_GRANTS = (
     "GRANT SELECT ON goose_db_version TO {role}",
     "GRANT SELECT, INSERT ON refund_orders TO {role}",
     "GRANT UPDATE (result, confirmed_at) ON refund_orders TO {role}",
+    "GRANT SELECT, INSERT ON refund_notifications TO {role}",
+    "GRANT UPDATE (status, attempt_count, next_attempt_at, "
+    "current_attempt_number, current_attempt_registered_at, "
+    "current_attempt_deadline, current_attempt_finished_at, "
+    "current_attempt_confirmed, last_failure, updated_at, confirmed_at) "
+    "ON refund_notifications TO {role}",
     "GRANT SELECT, INSERT ON mock_refund_transactions TO {role}",
 )
 REFUND_MIGRATION_LANE_GRANTS = tuple(
     statement
     for statement in REFUND_RUNTIME_GRANTS
     if "refund_orders" not in statement
+    and "refund_notifications" not in statement
     and "mock_refund_transactions" not in statement
 )
 
@@ -339,6 +363,7 @@ SOURCE_MANIFEST_EXPLICIT = (
     "migrations/00003_create_result_handling_records.sql",
     "migrations/00004_create_payment_notifications.sql",
     "migrations/00005_create_refunds.sql",
+    "migrations/00006_create_refund_notifications.sql",
 )
 SOURCE_MANIFEST_GLOBS = (
     "internal/**/*.go",
@@ -511,7 +536,7 @@ class Launcher:
             "core paths, order lookup, US1 real payment HTTP/byte-boundary/"
             "restart integration, US2 same-intent replay/conflict/"
             "concurrency/restart idempotency integration, and two run-owned "
-            "refund databases (restricted 1-5 runtime lane and management-"
+            "refund databases (restricted 1-6 runtime lane and management-"
             "owned 1-4 migration scenario lane) with pre-destroy drop "
             "verification and a verified fixed-revision baseline binary; "
             "owned cleanup only; not payment HTTP beyond "
@@ -3052,7 +3077,7 @@ class Launcher:
             == REFUND_ORDINARY_MIGRATION_VERSION,
             "refund-db",
             "migration-version",
-            "ordinary refund database is not at migration 5",
+            "ordinary refund database is not at migration 6",
         )
         record["migrated"] = True
         record["version"] = REFUND_ORDINARY_MIGRATION_VERSION
@@ -3194,6 +3219,40 @@ class Launcher:
             "SELECT NOT has_column_privilege(" + role + ", 'refund_orders', 'client_id', 'UPDATE')",
             "SELECT NOT has_table_privilege(" + role + ", 'refund_orders', 'DELETE')",
             "SELECT NOT has_table_privilege(" + role + ", 'refund_orders', 'TRUNCATE')",
+            "SELECT has_table_privilege(" + role + ", 'refund_notifications', 'SELECT')",
+            "SELECT has_table_privilege(" + role + ", 'refund_notifications', 'INSERT')",
+            *[
+                "SELECT has_column_privilege(" + role + ", 'refund_notifications', '"
+                + column + "', 'UPDATE')"
+                for column in (
+                    "status",
+                    "attempt_count",
+                    "next_attempt_at",
+                    "current_attempt_number",
+                    "current_attempt_registered_at",
+                    "current_attempt_deadline",
+                    "current_attempt_finished_at",
+                    "current_attempt_confirmed",
+                    "last_failure",
+                    "updated_at",
+                    "confirmed_at",
+                )
+            ],
+            *[
+                "SELECT NOT has_column_privilege(" + role + ", 'refund_notifications', '"
+                + column + "', 'UPDATE')"
+                for column in (
+                    "id",
+                    "refund_id",
+                    "payment_order_id",
+                    "client_id",
+                    "refund_order_no",
+                    "result",
+                    "created_at",
+                )
+            ],
+            "SELECT NOT has_table_privilege(" + role + ", 'refund_notifications', 'DELETE')",
+            "SELECT NOT has_table_privilege(" + role + ", 'refund_notifications', 'TRUNCATE')",
             "SELECT has_table_privilege(" + role + ", 'mock_refund_transactions', 'SELECT')",
             "SELECT has_table_privilege(" + role + ", 'mock_refund_transactions', 'INSERT')",
             "SELECT NOT has_table_privilege(" + role + ", 'mock_refund_transactions', 'UPDATE')",
@@ -3262,10 +3321,10 @@ class Launcher:
 
         The two databases are created through the container's management
         connection, verified absent first, and only then migrated. The ordinary
-        lane reaches migration 5 and receives the restricted runtime grants.
+        lane reaches migration 6 and receives the restricted runtime grants.
         The migration scenario lane stays at 1-4 and receives only the old-table
         grants for its restricted runtime login; T034's maintenance step may
-        add the refund-table grants after it applies 00005.
+        add the refund-table grants after it applies 00005 and 00006.
         """
         require(
             self.container_id is not None,

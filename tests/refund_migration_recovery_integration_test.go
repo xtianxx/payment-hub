@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"payment-hub/internal/notification"
 	"payment-hub/internal/refund"
 	"payment-hub/tests/harness"
 )
@@ -35,19 +36,38 @@ func refundMigrationPhase(t *testing.T, name string, fn func(t *testing.T)) {
 //     independently proves the ledger is still 1-4, no refund schema exists,
 //     and every existing payment is unchanged;
 //  4. only that verified not-applied state reaches the explicit reviewed
-//     forward decision. Real Goose applies 00005, but its receipt is again
-//     withheld; the test independently proves ledger 1-5, the complete refund
-//     schema, and unchanged existing data before any new version is started;
-//  5. a fixed pre-refund baseline binary, verified by its complete revision and
-//     digest, refuses to start because it does not know migration 5;
-//  6. the new version starts on the same database and serves the original
+//     forward decision. One real Goose attempt applies 00005 with its receipt
+//     withheld; the test independently proves ledger 1-5 and the exact
+//     00005-only refund schema before seeding anything;
+//  5. the ordinary helper seeds historical SUCCEEDED, FAILED, and UNKNOWN
+//     refunds plus one independent interrupted UNKNOWN whose persisted Mock
+//     fact is SUCCEEDED. All refund, Mock, and payment facts are snapshotted at
+//     exact 1-5;
+//  6. a second real Goose attempt applies only 00006 with its receipt withheld.
+//     The test independently proves ledger 1-6, unchanged 1-5 ledger rows,
+//     unchanged historical refund/Mock/payment facts, the complete 00006
+//     schema, and an empty notification table before any enabled application
+//     is started;
+//  7. a fixed pre-refund baseline binary, verified by its complete revision and
+//     digest, refuses to start because it does not know migrations 5 or 6;
+//  8. the new version starts on the same database and serves the original
 //     refunds, rejects new order numbers without occupying them, and produces
-//     no additional v3 Mock initiation or persistence effect.
+//     no additional v3 Mock initiation, persistence effect, or notification
+//     backfill;
+//  9. the real production application is then started against the same
+//     restricted migration DSN with refund notifications enabled. Historical
+//     SUCCEEDED/FAILED refunds are queried without retroactive notification;
+//     the original UNKNOWN still has no Mock fact; the independent interrupted
+//     UNKNOWN is reliably queried back to SUCCEEDED and produces exactly one
+//     delivered notification. The notification is repeated-query idempotent.
 //
 // No manual goose ledger write, down migration, ordinary refund database, or
-// Docker daemon call occurs in this test. The real Goose CLI is supplied by the
-// launcher from the already verified migration image; only its path and digest
-// reach this process.
+// Docker daemon call occurs in this test. The enabled-notification phase uses
+// the real production application in-process on the same restricted migration
+// DSN, plus the ordinary notification-receiver fixture's private schema in the
+// general test database; it never opens the ordinary refund database. The real
+// Goose CLI is supplied by the launcher from the already verified migration
+// image; only its path and digest reach this process.
 func TestRefundMigrationRecovery(t *testing.T) {
 	repoRoot := us1RepoRoot(t)
 	runID := us1RunID(t)
@@ -65,6 +85,12 @@ func TestRefundMigrationRecovery(t *testing.T) {
 	managementDSN, err := us1BuildAppDSN(management.Config().ConnConfig)
 	if err != nil {
 		t.Fatal("refund migration: cannot build management database URL")
+	}
+	// The maintenance/management DSN and the restricted runtime DSN are
+	// separate validated fixtures. Goose receives only the former; every
+	// started application receives only the latter.
+	if managementDSN == runtimeDSN {
+		t.Fatal("refund migration: management and runtime DSN fixtures are not independent")
 	}
 	role := refundMigrationRole(t)
 	clientID := us1UniqueClientID(t)
@@ -99,24 +125,28 @@ func TestRefundMigrationRecovery(t *testing.T) {
 	})
 
 	var (
-		paymentSucceeded, paymentFailed, paymentUnknown string
-		orderSucceeded, orderFailed, orderUnknown       string
-		paymentSnapshot                                 refundMigrationPaymentSnapshot
+		paymentSucceeded, paymentFailed, paymentUnknown, paymentRecovered string
+		orderSucceeded, orderFailed, orderUnknown, orderRecovered         string
+		paymentSnapshot                                                   refundMigrationPaymentSnapshot
 	)
 	refundMigrationPhase(t, "t042-seed-existing-payments-before-ambiguous-migration", func(t *testing.T) {
 		paymentSucceeded = refundMigrationSeedPayment(t, management, clientID, 1234)
 		paymentFailed = refundMigrationSeedPayment(t, management, clientID, 2345)
 		paymentUnknown = refundMigrationSeedPayment(t, management, clientID, 3456)
+		paymentRecovered = refundMigrationSeedPayment(t, management, clientID, 4567)
 		paymentSnapshot = refundMigrationSnapshotPayments(
 			t, management,
-			[]string{paymentSucceeded, paymentFailed, paymentUnknown},
+			[]string{paymentSucceeded, paymentFailed, paymentUnknown, paymentRecovered},
 		)
 		t.Logf("refund migration seeded existing payments: count=%d", paymentSnapshot.total)
 	})
 
 	refundMigrationPhase(t, "t042-ambiguous-not-applied", func(t *testing.T) {
 		refundMigrationCreateGooseConflict(t, management)
-		category := refundMigrationGooseUpWithheldReceipt(t, gooseBinary, repoRoot, managementDSN, gooseHome)
+		category := refundMigrationGooseUpWithheldReceipt(
+			t, gooseBinary, repoRoot, managementDSN, gooseHome,
+			refundMigrationHistoricalTargetVersion,
+		)
 		refundMigrationRemoveGooseConflict(t, management)
 
 		// Fixture sanity only: the test injected this conflict, so the real
@@ -139,40 +169,42 @@ func TestRefundMigrationRecovery(t *testing.T) {
 		}
 	})
 
-	var forwardLedger []refundMigrationLedgerRow
-	refundMigrationPhase(t, "t042-reviewed-forward-applied-receipt-withheld", func(t *testing.T) {
+	var ledgerAt5 []refundMigrationLedgerRow
+	refundMigrationPhase(t, "t042-reviewed-forward-00005-applied-receipt-withheld", func(t *testing.T) {
 		// Only the independently verified not-applied branch can reach this
-		// explicit review decision. One real forward migration attempt is made;
-		// its receipt is withheld, so the following checks are the only
-		// authority on whether 00005 was applied.
-		category := refundMigrationGooseUpWithheldReceipt(t, gooseBinary, repoRoot, managementDSN, gooseHome)
+		// explicit review decision. The first real forward attempt applies only
+		// 00005; its receipt is withheld, so the following checks are the only
+		// authority on whether the refund tables exist.
+		category := refundMigrationGooseUpWithheldReceipt(
+			t, gooseBinary, repoRoot, managementDSN, gooseHome,
+			refundMigrationHistoricalTargetVersion,
+		)
 
-		forwardLedger = refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5)
-		refundMigrationRequireSameLedger(t, forwardLedger[:4], initialLedger)
-		refundMigrationRequireRefundSchema(t, management)
+		ledgerAt5 = refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5)
+		refundMigrationRequireSameLedger(t, ledgerAt5[:4], initialLedger)
+		refundMigrationRequireRefundSchema(t, management, false)
 		refundMigrationRequireSamePayments(t, management, paymentSnapshot)
-		// The database is now applied. No second Goose invocation, down step,
-		// or manual ledger write happens from this point onward. A non-success
-		// receipt class is only a redacted diagnostic after the independent
-		// state checks; it never decides whether the state is applied.
+		// The exact 1-5 state is established without a Goose receipt. A
+		// non-success receipt class is only a redacted diagnostic after these
+		// independent checks; it never decides whether 00005 is applied.
 		if category != "completed" {
-			t.Logf("refund migration reviewed forward applied: redacted-goose-category=%s", category)
+			t.Logf("refund migration reviewed forward 00005 applied: redacted-goose-category=%s", category)
 		}
-		t.Logf("refund migration reviewed forward applied: ledger=1-5 prior-ledger-rows-unchanged complete-refund-schema existing-payments-unchanged new-version-not-started")
-	})
-
-	refundMigrationPhase(t, "restricted-runtime-boundary", func(t *testing.T) {
-		refundMigrationGrantRefundRuntime(t, management, role)
-		refundMigrationRequireRestrictedPrivileges(t, runtimePool, role)
-		t.Logf("refund migration restricted role: append-only refund boundary verified")
+		t.Logf("refund migration reviewed forward 00005 applied: ledger=1-5 1-4-rows-unchanged exact-00005-refund-schema no-notification-schema existing-payments-unchanged")
 	})
 
 	var (
-		succeededID, failedID, unknownID             string
-		succeededFact, failedFact, unknownFact       refundMigrationRefundFact
-		succeededCounts, failedCounts, unknownCounts refundMigrationCounts
+		succeededID, failedID, unknownID, recoveredID string
+		succeededFact, failedFact, unknownFact        refundMigrationRefundFact
+		recoveredFact                                 refundMigrationRefundFact
+		succeededMock, failedMock, recoveredMock      refundMigrationMockFact
+		succeededCounts, failedCounts                 refundMigrationCounts
+		unknownCounts, recoveredCounts                refundMigrationCounts
 	)
-	refundMigrationPhase(t, "seed-terminal-and-unknown-refunds", func(t *testing.T) {
+	refundMigrationPhase(t, "seed-historical-refunds-at-exact-1-5", func(t *testing.T) {
+		// These rows have the same shape and registration path as refunds made
+		// before 00006 existed. The original UNKNOWN sample deliberately has no
+		// Mock fact, so its pre-existing no-fact assertion stays intact.
 		orderSucceeded = refundUniqueOrderNo(t, "R-MIG-SUCCEEDED")
 		orderFailed = refundUniqueOrderNo(t, "R-MIG-FAILED")
 		orderUnknown = refundUniqueOrderNo(t, "R-MIG-UNKNOWN")
@@ -194,26 +226,100 @@ func TestRefundMigrationRecovery(t *testing.T) {
 			unknownFact.result != string(refund.ResultUnknown) {
 			t.Fatal("refund migration: seeded success/failed/unknown facts mismatch")
 		}
-		succeededMock, ok := refundMigrationReadMock(t, management, succeededID)
+		var ok bool
+		succeededMock, ok = refundMigrationReadMock(t, management, succeededID)
 		if !ok || succeededMock.result != string(refund.ResultSucceeded) {
 			t.Fatal("refund migration: seeded successful Mock fact mismatch")
 		}
-		failedMock, ok := refundMigrationReadMock(t, management, failedID)
+		failedMock, ok = refundMigrationReadMock(t, management, failedID)
 		if !ok || failedMock.result != string(refund.ResultFailed) {
 			t.Fatal("refund migration: seeded failed Mock fact mismatch")
 		}
 		if _, ok := refundMigrationReadMock(t, management, unknownID); ok {
 			t.Fatal("refund migration: seeded UNKNOWN refund unexpectedly has a Mock fact")
 		}
+
+		// This independent historical UNKNOWN has a persisted SUCCEEDED Mock
+		// decision but no refund confirmation. It is the only sample used to
+		// prove post-migration query recovery; it does not weaken the original
+		// no-Mock assertion above.
+		orderRecovered = refundUniqueOrderNo(t, "R-MIG-RECOVER")
+		recoveredID = refundMigrationSeedUnknownWithMockSuccess(
+			t, management, clientID, paymentRecovered, orderRecovered,
+		)
+		recoveredFact = refundMigrationReadRefund(t, management, recoveredID)
+		if recoveredFact.result != string(refund.ResultUnknown) || recoveredFact.confirmedAt != nil {
+			t.Fatal("refund migration: interrupted sample is not UNKNOWN without confirmation")
+		}
+		recoveredMock, ok = refundMigrationReadMock(t, management, recoveredID)
+		if !ok || recoveredMock.result != string(refund.ResultSucceeded) {
+			t.Fatal("refund migration: interrupted sample lacks its persisted successful Mock fact")
+		}
+
 		succeededCounts = refundMigrationCountFacts(t, management, paymentSucceeded)
 		failedCounts = refundMigrationCountFacts(t, management, paymentFailed)
 		unknownCounts = refundMigrationCountFacts(t, management, paymentUnknown)
+		recoveredCounts = refundMigrationCountFacts(t, management, paymentRecovered)
+		// effects and mockSuccesses are the same persisted Mock-success count
+		// in refundMigrationCountFacts. The interrupted sample already has one
+		// persisted success even though its refund remains UNKNOWN; the later
+		// query recovery must not add another.
 		if succeededCounts != (refundMigrationCounts{registered: 1, effects: 1, mockFacts: 1, mockSuccesses: 1}) ||
 			failedCounts != (refundMigrationCounts{registered: 1, effects: 0, mockFacts: 1, mockSuccesses: 0}) ||
-			unknownCounts != (refundMigrationCounts{registered: 1, effects: 0, mockFacts: 0, mockSuccesses: 0}) {
-			t.Fatalf("refund migration: seeded counts = %+v/%+v/%+v", succeededCounts, failedCounts, unknownCounts)
+			unknownCounts != (refundMigrationCounts{registered: 1, effects: 0, mockFacts: 0, mockSuccesses: 0}) ||
+			recoveredCounts != (refundMigrationCounts{registered: 1, effects: 1, mockFacts: 1, mockSuccesses: 1}) {
+			t.Fatalf("refund migration: seeded counts = %+v/%+v/%+v/%+v",
+				succeededCounts, failedCounts, unknownCounts, recoveredCounts)
 		}
-		t.Logf("refund migration seeded: succeeded=%s failed=%s unknown=%s effects=1", succeededID, failedID, unknownID)
+		t.Logf("refund migration seeded historical facts at 1-5: succeeded=%s failed=%s unknown=%s interrupted=%s old-success-effects=1 interrupted-persisted-mock-success=1",
+			succeededID, failedID, unknownID, recoveredID)
+	})
+
+	var forwardLedger []refundMigrationLedgerRow
+	refundMigrationPhase(t, "t042-reviewed-forward-00006-applied-receipt-withheld", func(t *testing.T) {
+		// The second real forward attempt applies only 00006 over the exact
+		// 1-5 database that already contains historical refunds. Its receipt is
+		// again withheld; the state checks are the only authority.
+		category := refundMigrationGooseUpWithheldReceipt(
+			t, gooseBinary, repoRoot, managementDSN, gooseHome,
+			refundMigrationCurrentTargetVersion,
+		)
+
+		forwardLedger = refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5, 6)
+		refundMigrationRequireSameLedger(t, forwardLedger[:5], ledgerAt5)
+		refundMigrationRequireRefundSchema(t, management, true)
+		refundMigrationRequireRefundNotificationSchema(t, management)
+		refundMigrationRequireNoRefundNotificationBackfill(t, management)
+		refundMigrationRequireSamePayments(t, management, paymentSnapshot)
+
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, succeededID), succeededFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, failedID), failedFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, unknownID), unknownFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, recoveredID), recoveredFact)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, succeededID), succeededMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, failedID), failedMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, recoveredID), recoveredMock)
+		if _, ok := refundMigrationReadMock(t, management, unknownID); ok {
+			t.Fatal("refund migration: 00006 unexpectedly added a Mock fact to the original UNKNOWN")
+		}
+		if refundMigrationCountFacts(t, management, paymentSucceeded) != succeededCounts ||
+			refundMigrationCountFacts(t, management, paymentFailed) != failedCounts ||
+			refundMigrationCountFacts(t, management, paymentUnknown) != unknownCounts ||
+			refundMigrationCountFacts(t, management, paymentRecovered) != recoveredCounts {
+			t.Fatal("refund migration: 00006 changed historical refund/Mock counts")
+		}
+		// The database is now applied. No further Goose invocation, down step,
+		// or manual ledger write happens from this point onward.
+		if category != "completed" {
+			t.Logf("refund migration reviewed forward 00006 applied: redacted-goose-category=%s", category)
+		}
+		t.Logf("refund migration reviewed forward 00006 applied: ledger=1-6 1-5-rows-unchanged historical-refunds-and-Mock-facts-unchanged complete-refund-schema refund-notification-schema existing-payments-unchanged no-backfill")
+	})
+
+	refundMigrationPhase(t, "restricted-runtime-boundary", func(t *testing.T) {
+		refundMigrationGrantRefundRuntime(t, management, role)
+		refundMigrationRequireRestrictedPrivileges(t, runtimePool, role)
+		t.Logf("refund migration restricted role: append-only refund boundary verified")
 	})
 
 	refundMigrationPhase(t, "fixed-baseline-refuses-to-start", func(t *testing.T) {
@@ -222,13 +328,20 @@ func TestRefundMigrationRecovery(t *testing.T) {
 			t, baselineArtifacts, baselineBinary, repoRoot, runtimeDSN,
 			clientID, us2APIKeyA, us1ObserverSocket(t), runID, us1Epoch(t), 1,
 		)
-		afterBaselineLedger := refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5)
+		afterBaselineLedger := refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5, 6)
 		refundMigrationRequireSameLedger(t, afterBaselineLedger, forwardLedger)
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, succeededID), succeededFact)
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, failedID), failedFact)
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, unknownID), unknownFact)
-		refundMigrationRequireRefundSchema(t, management)
-		t.Logf("refund migration fixed baseline refusal: sha=%s exit=%d ledger-and-facts-unchanged",
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, recoveredID), recoveredFact)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, succeededID), succeededMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, failedID), failedMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, recoveredID), recoveredMock)
+		refundMigrationRequireRefundSchema(t, management, true)
+		refundMigrationRequireRefundNotificationSchema(t, management)
+		refundMigrationRequireNoRefundNotificationBackfill(t, management)
+		refundMigrationRequireSamePayments(t, management, paymentSnapshot)
+		t.Logf("refund migration fixed baseline refusal: sha=%s exit=%d ledger-facts-and-payments-unchanged",
 			refundMigrationBaselineSourceSHA, baselineExit.Code)
 	})
 
@@ -236,7 +349,8 @@ func TestRefundMigrationRecovery(t *testing.T) {
 		refundMigrationRequireDedupConstraints(t, management, clientID, paymentSucceeded, paymentFailed, orderFailed)
 		if refundMigrationCountFacts(t, management, paymentSucceeded) != succeededCounts ||
 			refundMigrationCountFacts(t, management, paymentFailed) != failedCounts ||
-			refundMigrationCountFacts(t, management, paymentUnknown) != unknownCounts {
+			refundMigrationCountFacts(t, management, paymentUnknown) != unknownCounts ||
+			refundMigrationCountFacts(t, management, paymentRecovered) != recoveredCounts {
 			t.Fatal("refund migration: rolled-back dedup probes changed persisted counts")
 		}
 		t.Logf("refund migration double dedup: refund-binding/active-refund/Mock-success constraints enforced")
@@ -319,12 +433,17 @@ func TestRefundMigrationRecovery(t *testing.T) {
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, succeededID), succeededFact)
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, failedID), failedFact)
 		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, unknownID), unknownFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, recoveredID), recoveredFact)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, succeededID), succeededMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, failedID), failedMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, recoveredID), recoveredMock)
 		afterOperationsCounts := refundMigrationCountFacts(t, management, paymentSucceeded)
 		if afterOperationsCounts != succeededCounts {
 			t.Fatalf("refund migration: successful refund effects changed: got %+v want %+v", afterOperationsCounts, succeededCounts)
 		}
 		if refundMigrationCountFacts(t, management, paymentFailed) != failedCounts ||
-			refundMigrationCountFacts(t, management, paymentUnknown) != unknownCounts {
+			refundMigrationCountFacts(t, management, paymentUnknown) != unknownCounts ||
+			refundMigrationCountFacts(t, management, paymentRecovered) != recoveredCounts {
 			t.Fatal("refund migration: replay or rejection changed a persisted fact count")
 		}
 		if replayedSucceeded.RefundID != succeededID || replayedFailed.RefundID != failedID {
@@ -339,10 +458,145 @@ func TestRefundMigrationRecovery(t *testing.T) {
 		us1CloseObserver(t, observer)
 		refundRequireFinalSnapshot(t, observer, runID, epoch, harness.Counts{}, 1)
 
-		finalLedger := refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5)
+		finalLedger := refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5, 6)
 		refundMigrationRequireSameLedger(t, finalLedger, forwardLedger)
-		refundMigrationRequireRefundSchema(t, management)
+		refundMigrationRequireRefundSchema(t, management, true)
+		refundMigrationRequireRefundNotificationSchema(t, management)
+		refundMigrationRequireNoRefundNotificationBackfill(t, management)
 		refundMigrationRequireSamePayments(t, management, paymentSnapshot)
-		t.Logf("refund migration recovery: ledger=1-5 v3-counts=0 effects=1 blocked-orders-unoccupied")
+		t.Logf("refund migration recovery: ledger=1-6 v3-counts=0 old-success-effects=1 interrupted-persisted-mock-success=1 blocked-orders-unoccupied recovered-sample-still-unknown no-notification-backfill")
+	})
+
+	refundMigrationPhase(t, "notifications-enabled-after-migration", func(t *testing.T) {
+		key := notificationNewKey(t, "refund-migration-recovery")
+		receiverFixture := harness.NewRefundNotificationFixture(t)
+		refundNotificationPrepare(t, receiverFixture, clientID, key, orderRecovered, recoveredID, paymentRecovered)
+		receiver := refundNotificationStartReceiver(t, receiverFixture)
+		subject := refundNotificationStartInProcessApp(t, runtimeDSN, clientID,
+			[]string{refundNotificationDestinationsEnvName + "=" +
+				refundNotificationDestinationValue(t, clientID, receiver.URL(), key)})
+		addr := subject.addr
+
+		// Historical SUCCEEDED/FAILED refunds were terminal before enablement.
+		// Querying them through the enabled production path must not create
+		// outbox rows or retrofit notifications.
+		requestCtx, requestCancel := refundRequestContext()
+		resp, body, err := refundGet(requestCtx, addr, us1APIKey, orderSucceeded)
+		requestCancel()
+		if err != nil {
+			t.Fatal("refund migration: enabled query of historical success failed")
+		}
+		refundRequireResponse(t, resp, body, http.StatusOK,
+			succeededID, paymentSucceeded, orderSucceeded, 1234, "CNY", refund.ResultSucceeded)
+
+		requestCtx, requestCancel = refundRequestContext()
+		resp, body, err = refundGet(requestCtx, addr, us1APIKey, orderFailed)
+		requestCancel()
+		if err != nil {
+			t.Fatal("refund migration: enabled query of historical failure failed")
+		}
+		refundRequireResponse(t, resp, body, http.StatusOK,
+			failedID, paymentFailed, orderFailed, 2345, "CNY", refund.ResultFailed)
+
+		notificationFixture := refundFixture{pool: management}
+		if got := notificationFixture.countRefundNotifications(t, succeededID); got != 0 {
+			t.Fatalf("refund migration: historical success was retroactively notified %d time(s)", got)
+		}
+		if got := notificationFixture.countRefundNotifications(t, failedID); got != 0 {
+			t.Fatalf("refund migration: historical failure was notified %d time(s)", got)
+		}
+		if got := notificationFixture.countRefundNotifications(t, unknownID); got != 0 {
+			t.Fatalf("refund migration: original UNKNOWN without Mock fact gained %d notification(s)", got)
+		}
+		if _, ok := refundMigrationReadMock(t, management, unknownID); ok {
+			t.Fatal("refund migration: enabled query added a Mock fact to the original UNKNOWN")
+		}
+
+		// The independent interrupted UNKNOWN has a persisted SUCCEEDED Mock
+		// fact. The ordinary query must recover it to SUCCEEDED and create one
+		// notification only.
+		requestCtx, requestCancel = refundRequestContext()
+		resp, body, err = refundGet(requestCtx, addr, us1APIKey, orderRecovered)
+		requestCancel()
+		if err != nil {
+			t.Fatal("refund migration: enabled query of interrupted UNKNOWN failed")
+		}
+		refundRequireResponse(t, resp, body, http.StatusOK,
+			recoveredID, paymentRecovered, orderRecovered, 4567, "CNY", refund.ResultSucceeded)
+
+		request := refundNotificationWaitRequests(t, receiver.capture, 1,
+			refundNotificationDeliveryBudget, "migration interrupted-refund notification")[0]
+		want := notification.RefundMessage{
+			NotificationID: request.Parsed.NotificationID,
+			PaymentID:      paymentRecovered,
+			RefundID:       recoveredID,
+			RefundOrderNo:  orderRecovered,
+			EventType:      refundNotificationEventType,
+			Result:         "SUCCEEDED",
+		}
+		refundNotificationRequireMessage(t, request, want)
+		state := refundNotificationWaitConfirmed(t, notificationFixture, recoveredID,
+			refundNotificationDeliveryBudget, "migration interrupted-refund notification")
+		if state.id != want.NotificationID || state.client != clientID ||
+			state.paymentID != paymentRecovered || state.orderNo != orderRecovered ||
+			state.result != "SUCCEEDED" || state.attemptCount != 1 || state.nextAttemptAt != nil {
+			t.Fatal("refund migration: interrupted-refund notification state mismatch")
+		}
+		if effect := refundNotificationEffectCount(t, receiverFixture, clientID, want.NotificationID); effect != 1 {
+			t.Fatalf("refund migration: interrupted-refund receiver effects = %d want 1", effect)
+		}
+
+		// A repeated read-only query must not add a second notification.
+		requestCtx, requestCancel = refundRequestContext()
+		resp, body, err = refundGet(requestCtx, addr, us1APIKey, orderRecovered)
+		requestCancel()
+		if err != nil {
+			t.Fatal("refund migration: repeated enabled query of interrupted refund failed")
+		}
+		refundRequireResponse(t, resp, body, http.StatusOK,
+			recoveredID, paymentRecovered, orderRecovered, 4567, "CNY", refund.ResultSucceeded)
+		if got := notificationFixture.countRefundNotifications(t, recoveredID); got != 1 {
+			t.Fatalf("refund migration: repeated query changed the notification count: %d", got)
+		}
+
+		refundNotificationStopInProcessApp(t, subject)
+		if got := receiver.capture.count(); got != 1 {
+			t.Fatalf("refund migration: interrupted-refund network requests = %d want 1", got)
+		}
+
+		// Historical registration, Mock, and payment facts remain untouched.
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, succeededID), succeededFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, failedID), failedFact)
+		refundMigrationRequireRefundFact(t, refundMigrationReadRefund(t, management, unknownID), unknownFact)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, succeededID), succeededMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, failedID), failedMock)
+		refundMigrationRequireMockFact(t, mustRefundMigrationMock(t, management, recoveredID), recoveredMock)
+		if counts := refundMigrationCountFacts(t, management, paymentSucceeded); counts != succeededCounts {
+			t.Fatalf("refund migration: historical success counts changed: got %+v want %+v", counts, succeededCounts)
+		}
+		if counts := refundMigrationCountFacts(t, management, paymentFailed); counts != failedCounts {
+			t.Fatalf("refund migration: historical failure counts changed: got %+v want %+v", counts, failedCounts)
+		}
+		if counts := refundMigrationCountFacts(t, management, paymentUnknown); counts != unknownCounts {
+			t.Fatalf("refund migration: original UNKNOWN counts changed: got %+v want %+v", counts, unknownCounts)
+		}
+		recoveredAfter := refundMigrationReadRefund(t, management, recoveredID)
+		refundMigrationRequireRefundRegistrationUnchanged(t, recoveredAfter, recoveredFact)
+		if recoveredAfter.result != string(refund.ResultSucceeded) || recoveredAfter.confirmedAt == nil {
+			t.Fatal("refund migration: interrupted refund was not durably confirmed by query")
+		}
+		if counts := refundMigrationCountFacts(t, management, paymentRecovered); counts != (refundMigrationCounts{registered: 1, effects: 1, mockFacts: 1, mockSuccesses: 1}) {
+			t.Fatalf("refund migration: interrupted refund counts after recovery = %+v", counts)
+		}
+		if got := refundMigrationCountRefundNotifications(t, management); got != 1 {
+			t.Fatalf("refund migration: notification table has %d row(s) want exactly the recovered one", got)
+		}
+		refundMigrationRequireSamePayments(t, management, paymentSnapshot)
+
+		finalLedger := refundMigrationRequireLedger(t, management, 1, 2, 3, 4, 5, 6)
+		refundMigrationRequireSameLedger(t, finalLedger, forwardLedger)
+		refundMigrationRequireRefundSchema(t, management, true)
+		refundMigrationRequireRefundNotificationSchema(t, management)
+		t.Logf("refund migration notifications enabled after migration: historical-success-not-notified historical-failure-not-notified original-unknown-no-mock recovered-unknown-exactly-one-notification delivered-and-confirmed")
 	})
 }

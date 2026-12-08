@@ -45,6 +45,14 @@ const (
 	refundMigrationGooseDigestEnv = "PAYMENT_HUB_REFUND_GOOSE_BINARY_SHA256"
 	refundMigrationGooseVersion   = "goose version: v3.29.0"
 	refundMigrationGooseBudget    = 30 * time.Second
+
+	// The ambiguous not-applied attempt and the first reviewed forward step
+	// both target 00005. The second reviewed forward step applies only 00006,
+	// after historical refunds have been seeded at exact 1-5. This keeps the
+	// original failure/withheld-receipt semantics while proving the real
+	// 5-to-6 upgrade over existing refund data.
+	refundMigrationHistoricalTargetVersion = "5"
+	refundMigrationCurrentTargetVersion    = "6"
 )
 
 func refundMigrationRequireBaseline(t *testing.T) string {
@@ -155,14 +163,17 @@ func refundMigrationGooseProcessEnv(home string) []string {
 }
 
 // refundMigrationGooseUpWithheldReceipt starts the real Goose CLI against the
-// harness-verified management database. The management DSN is passed only
-// through the child environment; it is never placed in argv, logs, reports, or
-// a Hub process. The process is waited for, but its exit status and output are
+// harness-verified management database with an explicit target version. The
+// ambiguous phase and the first reviewed forward step target 00005; the second
+// reviewed forward step targets the current 00006. The management DSN is
+// passed only through the child environment; it is never placed in argv, logs,
+// reports, or a Hub process. The process is waited for, but its exit status and
+// output are
 // deliberately not returned as a decision: callers must establish the state
 // from the ledger, schema, and existing data snapshot. The fixed category is
 // diagnostic only and never contains raw Goose output.
 func refundMigrationGooseUpWithheldReceipt(
-	t *testing.T, gooseBinary, repoRoot, managementDSN, home string,
+	t *testing.T, gooseBinary, repoRoot, managementDSN, home, targetVersion string,
 ) string {
 	t.Helper()
 
@@ -175,7 +186,8 @@ func refundMigrationGooseUpWithheldReceipt(
 		"-no-color",
 		"-timeout=20s",
 		"-dir="+filepath.Join(repoRoot, "migrations"),
-		"up",
+		"up-to",
+		targetVersion,
 	)
 	cmd.Dir = repoRoot
 	env := refundMigrationGooseProcessEnv(home)
@@ -364,6 +376,25 @@ var refundMigrationReservedConstraintNames = []string{
 	"refund_orders_payment_snapshot_fk",
 	"refund_orders_identity_snapshot_key",
 	"refund_orders_pkey",
+	"refund_orders_notification_identity_key",
+	"refund_notifications_pkey",
+	"refund_notifications_refund_id_key",
+	"refund_notifications_refund_fk",
+	"refund_notifications_client_id_check",
+	"refund_notifications_refund_order_no_check",
+	"refund_notifications_result_check",
+	"refund_notifications_status_check",
+	"refund_notifications_attempt_count_check",
+	"refund_notifications_last_failure_check",
+	"refund_notifications_current_attempt_check",
+	"refund_notifications_current_attempt_finish_check",
+	"refund_notifications_confirmed_check",
+	"refund_notifications_confirmed_at_only_check",
+	"refund_notifications_confirmed_attempt_status_check",
+	"refund_notifications_confirmed_time_check",
+	"refund_notifications_exhausted_check",
+	"refund_notifications_pending_progress_check",
+	"refund_notifications_terminal_next_check",
 	"mock_refund_transactions_pkey",
 	"mock_refund_transactions_result_check",
 	"mock_refund_transactions_refund_fk",
@@ -382,6 +413,11 @@ var refundMigrationReservedIndexNames = []string{
 	"refund_orders_client_refund_order_no_key",
 	"refund_orders_identity_snapshot_key",
 	"refund_orders_payment_active_key",
+	"refund_orders_notification_identity_key",
+	"refund_notifications_pkey",
+	"refund_notifications_refund_id_key",
+	"refund_notifications_pending_ready_idx",
+	"refund_notifications_pending_deadline_idx",
 	"mock_refund_transactions_pkey",
 	"mock_refund_transactions_payment_succeeded_key",
 }
@@ -393,14 +429,14 @@ var refundMigrationReservedTriggerNames = []string{
 	"mock_refund_transactions_reject_mutation",
 }
 
-// refundMigrationRequireNoRefundSchema proves the migration left neither the
-// two refund tables nor any reserved refund object behind. It is used after a
-// known controlled failure and after the ambiguous not-applied branch before
-// any forward recovery is considered.
+// refundMigrationRequireNoRefundSchema proves the migration left none of the
+// refund tables, the notification outbox, or any reserved object behind. It is
+// used after a known controlled failure and after the ambiguous not-applied
+// branch before any forward recovery is considered.
 func refundMigrationRequireNoRefundSchema(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 
-	for _, name := range []string{"refund_orders", "mock_refund_transactions"} {
+	for _, name := range []string{"refund_orders", "mock_refund_transactions", "refund_notifications"} {
 		if refundMigrationRelationExists(t, pool, name) {
 			t.Fatalf("refund migration: prior migration left relation %s", name)
 		}
@@ -787,17 +823,23 @@ func refundMigrationRequireTriggerFunctions(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
-// refundMigrationRequireRefundSchema checks the complete observable 00005
+// refundMigrationRequireRefundSchema checks the complete observable refund
 // schema: tables, columns, defaults, constraints, foreign-key actions, indexes,
 // partial predicates, trigger timing/events/functions, and trigger functions.
-// It never modifies the schema.
-func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool) {
+// It never modifies the schema. After exactly 00005, withRefundNotifications is
+// false: the 00006-only identity constraint/index and the notification outbox
+// must still be absent. After 00006 it is true and the delta must exist. The
+// notification table itself is checked separately.
+func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool, withRefundNotifications bool) {
 	t.Helper()
 
 	for _, name := range []string{"refund_orders", "mock_refund_transactions"} {
 		if !refundMigrationRelationExists(t, pool, name) {
 			t.Fatalf("refund migration: relation %s is missing after 00005", name)
 		}
+	}
+	if !withRefundNotifications && refundMigrationRelationExists(t, pool, "refund_notifications") {
+		t.Fatal("refund migration: refund_notifications exists before 00006")
 	}
 
 	refundMigrationRequireColumns(t, "refund_orders", refundMigrationColumns(t, pool, "refund_orders"), []refundMigrationColumn{
@@ -821,8 +863,15 @@ func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool) {
 	})
 
 	refundConstraints := refundMigrationConstraints(t, pool, "refund_orders")
-	if len(refundConstraints) != 10 {
-		t.Fatalf("refund migration: refund_orders has %d constraints want 10", len(refundConstraints))
+	// Exact 00005 has 10 constraints and 4 indexes. 00006 adds only the
+	// five-column notification identity key/index on this table before the
+	// separate outbox table.
+	wantRefundConstraints := 10
+	if withRefundNotifications {
+		wantRefundConstraints = 11
+	}
+	if len(refundConstraints) != wantRefundConstraints {
+		t.Fatalf("refund migration: refund_orders has %d constraints want %d", len(refundConstraints), wantRefundConstraints)
 	}
 	refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_pkey", "p", []string{"id"})
 	clientCheck := refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_client_id_check", "c", nil)
@@ -833,6 +882,11 @@ func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool) {
 	confirmationCheck := refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_result_confirmed_at_check", "c", nil)
 	refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_client_refund_order_no_key", "u", []string{"client_id", "refund_order_no"})
 	refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_identity_snapshot_key", "u", []string{"id", "payment_order_id", "amount", "currency"})
+	if withRefundNotifications {
+		refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_notification_identity_key", "u", []string{"id", "client_id", "refund_order_no", "payment_order_id", "result"})
+	} else if _, ok := refundConstraints["refund_orders_notification_identity_key"]; ok {
+		t.Fatal("refund migration: 00006 refund notification identity constraint exists before 00006")
+	}
 	snapshotFK := refundMigrationRequireConstraint(t, refundConstraints, "refund_orders_payment_snapshot_fk", "f", []string{"client_id", "payment_order_id", "amount", "currency"})
 	if snapshotFK.referencedTable != "payment_orders" ||
 		!slices.Equal(snapshotFK.referencedColumns, []string{"client_id", "id", "amount", "currency"}) ||
@@ -884,12 +938,21 @@ func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool) {
 	)
 
 	refundIndexes := refundMigrationIndexes(t, pool, "refund_orders")
-	if len(refundIndexes) != 4 {
-		t.Fatalf("refund migration: refund_orders has %d indexes want 4", len(refundIndexes))
+	wantRefundIndexes := 4
+	if withRefundNotifications {
+		wantRefundIndexes = 5
+	}
+	if len(refundIndexes) != wantRefundIndexes {
+		t.Fatalf("refund migration: refund_orders has %d indexes want %d", len(refundIndexes), wantRefundIndexes)
 	}
 	refundMigrationRequireIndex(t, refundIndexes, "refund_orders_pkey", true, true, []string{"id"})
 	refundMigrationRequireIndex(t, refundIndexes, "refund_orders_client_refund_order_no_key", true, false, []string{"client_id", "refund_order_no"})
 	refundMigrationRequireIndex(t, refundIndexes, "refund_orders_identity_snapshot_key", true, false, []string{"id", "payment_order_id", "amount", "currency"})
+	if withRefundNotifications {
+		refundMigrationRequireIndex(t, refundIndexes, "refund_orders_notification_identity_key", true, false, []string{"id", "client_id", "refund_order_no", "payment_order_id", "result"})
+	} else if _, ok := refundIndexes["refund_orders_notification_identity_key"]; ok {
+		t.Fatal("refund migration: 00006 refund notification identity index exists before 00006")
+	}
 	active := refundMigrationRequireIndex(t, refundIndexes, "refund_orders_payment_active_key", true, false, []string{"payment_order_id"})
 	if !strings.Contains(active.predicate, "UNKNOWN") || !strings.Contains(active.predicate, "SUCCEEDED") {
 		t.Fatalf("refund migration: active-refund predicate = %q", active.predicate)
@@ -919,6 +982,88 @@ func refundMigrationRequireRefundSchema(t *testing.T, pool *pgxpool.Pool) {
 	refundMigrationRequireTrigger(t, mockTriggers, "mock_refund_transactions_reject_mutation", "BEFORE", "mock_refund_transactions_reject_mutation", "DELETE", "UPDATE")
 
 	refundMigrationRequireTriggerFunctions(t, pool)
+}
+
+// refundMigrationRequireRefundNotificationSchema checks the minimal 00006
+// shape needed by this recovery lane: the outbox exists, its refund identity is
+// unique, and its client/order/payment/result association is the same refund
+// row. Detailed constraint and privilege matrices live in the ordinary-lane
+// schema test.
+func refundMigrationRequireRefundNotificationSchema(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+
+	if !refundMigrationRelationExists(t, pool, "refund_notifications") {
+		t.Fatal("refund migration: refund_notifications is missing after 00006")
+	}
+	constraints := refundMigrationConstraints(t, pool, "refund_notifications")
+	if len(constraints) != 18 {
+		t.Fatalf("refund migration: refund_notifications has %d constraints want 18", len(constraints))
+	}
+	refundMigrationRequireConstraint(t, constraints, "refund_notifications_pkey", "p", []string{"id"})
+	refundMigrationRequireConstraint(t, constraints, "refund_notifications_refund_id_key", "u", []string{"refund_id"})
+	fk := refundMigrationRequireConstraint(t, constraints, "refund_notifications_refund_fk", "f",
+		[]string{"refund_id", "client_id", "refund_order_no", "payment_order_id", "result"})
+	if fk.referencedTable != "refund_orders" ||
+		!slices.Equal(fk.referencedColumns, []string{"id", "client_id", "refund_order_no", "payment_order_id", "result"}) ||
+		fk.deleteAction != "r" {
+		t.Fatalf("refund migration: refund notification foreign key mismatch: %+v", fk)
+	}
+	resultCheck := refundMigrationRequireConstraint(t, constraints, "refund_notifications_result_check", "c", nil)
+	if !strings.Contains(resultCheck.definition, "SUCCEEDED") ||
+		strings.Contains(resultCheck.definition, "FAILED") ||
+		strings.Contains(resultCheck.definition, "UNKNOWN") {
+		t.Fatalf("refund migration: notification result check is not success-only: %s", resultCheck.definition)
+	}
+	statusCheck := refundMigrationRequireConstraint(t, constraints, "refund_notifications_status_check", "c", nil)
+	for _, token := range []string{"PENDING", "CONFIRMED", "EXHAUSTED"} {
+		if !strings.Contains(statusCheck.definition, token) {
+			t.Fatalf("refund migration: notification status check is missing %q: %s", token, statusCheck.definition)
+		}
+	}
+
+	indexes := refundMigrationIndexes(t, pool, "refund_notifications")
+	if len(indexes) != 4 {
+		t.Fatalf("refund migration: refund_notifications has %d indexes want 4", len(indexes))
+	}
+	refundMigrationRequireIndex(t, indexes, "refund_notifications_pkey", true, true, []string{"id"})
+	refundMigrationRequireIndex(t, indexes, "refund_notifications_refund_id_key", true, false, []string{"refund_id"})
+	ready := refundMigrationRequireIndex(t, indexes, "refund_notifications_pending_ready_idx", false, false,
+		[]string{"next_attempt_at", "created_at", "id"})
+	if !strings.Contains(ready.predicate, "PENDING") {
+		t.Fatalf("refund migration: notification ready predicate = %q", ready.predicate)
+	}
+	deadline := refundMigrationRequireIndex(t, indexes, "refund_notifications_pending_deadline_idx", false, false,
+		[]string{"current_attempt_deadline"})
+	if !strings.Contains(deadline.predicate, "PENDING") ||
+		!strings.Contains(deadline.predicate, "current_attempt_finished_at IS NULL") {
+		t.Fatalf("refund migration: notification deadline predicate = %q", deadline.predicate)
+	}
+}
+
+func refundMigrationCountRefundNotifications(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), us1RequestBudget)
+	defer cancel()
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM refund_notifications`).Scan(&count); err != nil {
+		t.Fatalf("refund migration: notification count query failed (%s)", us1SQLState(err))
+	}
+	return count
+}
+
+// refundMigrationRequireNoRefundNotificationBackfill proves that advancing an
+// older database to 00006 does not synthesize records for refunds that were
+// confirmed before refund notifications were enabled.
+func refundMigrationRequireNoRefundNotificationBackfill(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+
+	if !refundMigrationRelationExists(t, pool, "refund_notifications") {
+		t.Fatal("refund migration: refund_notifications is missing")
+	}
+	if count := refundMigrationCountRefundNotifications(t, pool); count != 0 {
+		t.Fatalf("refund migration: older confirmations were backfilled into %d notifications", count)
+	}
 }
 
 func refundMigrationRead00005(t *testing.T, repoRoot string) string {
@@ -991,6 +1136,12 @@ func refundMigrationGrantRefundRuntime(t *testing.T, pool *pgxpool.Pool, role st
 	if _, err := pool.Exec(ctx, fmt.Sprintf(`
 		GRANT SELECT, INSERT ON refund_orders TO %[1]s;
 		GRANT UPDATE (result, confirmed_at) ON refund_orders TO %[1]s;
+		GRANT SELECT, INSERT ON refund_notifications TO %[1]s;
+		GRANT UPDATE (status, attempt_count, next_attempt_at,
+		              current_attempt_number, current_attempt_registered_at,
+		              current_attempt_deadline, current_attempt_finished_at,
+		              current_attempt_confirmed, last_failure, updated_at,
+		              confirmed_at) ON refund_notifications TO %[1]s;
 		GRANT SELECT, INSERT ON mock_refund_transactions TO %[1]s;
 	`, quoted)); err != nil {
 		t.Fatalf("refund migration: restricted refund grants failed (%s)", us1SQLState(err))
@@ -1006,6 +1157,9 @@ func refundMigrationRequireRestrictedPrivileges(t *testing.T, pool *pgxpool.Pool
 	var ledgerInsert, ledgerUpdate, ledgerDelete bool
 	var refundSelect, refundInsert, refundResultUpdate, refundConfirmedUpdate bool
 	var refundOtherUpdate, refundDelete bool
+	var notificationSelect, notificationInsert bool
+	var notificationStatusUpdate, notificationConfirmedUpdate bool
+	var notificationIdentityUpdate, notificationDelete, notificationTruncate bool
 	var mockSelect, mockInsert, mockUpdate, mockDelete bool
 	if err := pool.QueryRow(ctx, `
 		SELECT current_user,
@@ -1018,6 +1172,13 @@ func refundMigrationRequireRestrictedPrivileges(t *testing.T, pool *pgxpool.Pool
 		       has_column_privilege(current_user, 'refund_orders', 'confirmed_at', 'UPDATE'),
 		       has_column_privilege(current_user, 'refund_orders', 'client_id', 'UPDATE'),
 		       has_table_privilege(current_user, 'refund_orders', 'DELETE'),
+		       has_table_privilege(current_user, 'refund_notifications', 'SELECT'),
+		       has_table_privilege(current_user, 'refund_notifications', 'INSERT'),
+		       has_column_privilege(current_user, 'refund_notifications', 'status', 'UPDATE'),
+		       has_column_privilege(current_user, 'refund_notifications', 'confirmed_at', 'UPDATE'),
+		       has_column_privilege(current_user, 'refund_notifications', 'client_id', 'UPDATE'),
+		       has_table_privilege(current_user, 'refund_notifications', 'DELETE'),
+		       has_table_privilege(current_user, 'refund_notifications', 'TRUNCATE'),
 		       has_table_privilege(current_user, 'mock_refund_transactions', 'SELECT'),
 		       has_table_privilege(current_user, 'mock_refund_transactions', 'INSERT'),
 		       has_table_privilege(current_user, 'mock_refund_transactions', 'UPDATE'),
@@ -1027,6 +1188,9 @@ func refundMigrationRequireRestrictedPrivileges(t *testing.T, pool *pgxpool.Pool
 		&ledgerInsert, &ledgerUpdate, &ledgerDelete,
 		&refundSelect, &refundInsert, &refundResultUpdate, &refundConfirmedUpdate,
 		&refundOtherUpdate, &refundDelete,
+		&notificationSelect, &notificationInsert,
+		&notificationStatusUpdate, &notificationConfirmedUpdate,
+		&notificationIdentityUpdate, &notificationDelete, &notificationTruncate,
 		&mockSelect, &mockInsert, &mockUpdate, &mockDelete,
 	); err != nil {
 		t.Fatalf("refund migration: restricted privilege query failed (%s)", us1SQLState(err))
@@ -1042,6 +1206,13 @@ func refundMigrationRequireRestrictedPrivileges(t *testing.T, pool *pgxpool.Pool
 	}
 	if refundOtherUpdate || refundDelete {
 		t.Fatal("refund migration: restricted run role has excess refund privileges")
+	}
+	if !notificationSelect || !notificationInsert ||
+		!notificationStatusUpdate || !notificationConfirmedUpdate {
+		t.Fatal("refund migration: restricted run role lacks approved notification privileges")
+	}
+	if notificationIdentityUpdate || notificationDelete || notificationTruncate {
+		t.Fatal("refund migration: restricted run role has excess notification privileges")
 	}
 	if !mockSelect || !mockInsert || mockUpdate || mockDelete {
 		t.Fatal("refund migration: restricted run role has non-append-only Mock refund privileges")
@@ -1209,6 +1380,57 @@ func refundMigrationSeedRefund(t *testing.T, pool *pgxpool.Pool, client, payment
 	return refundID
 }
 
+// refundMigrationSeedUnknownWithMockSuccess seeds the exact interrupted state
+// left when the Mock side persisted a SUCCEEDED decision but the refund row was
+// not yet confirmed. The refund stays UNKNOWN; only VerifyRefund later supplies
+// the existing fact. This is deliberately separate from the original UNKNOWN
+// sample, whose no-Mock-fact assertion remains unchanged.
+func refundMigrationSeedUnknownWithMockSuccess(
+	t *testing.T, pool *pgxpool.Pool, client, paymentID, orderNo string,
+) string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*us1RequestBudget)
+	defer cancel()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("refund migration: interrupted refund transaction failed (%s)", us1SQLState(err))
+	}
+	defer func() {
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), us1CleanupBudget)
+		defer rollbackCancel()
+		us2RequireRollback(t, tx.Rollback(rollbackCtx), "refund migration interrupted sample seed")
+	}()
+
+	var amount int64
+	var currency string
+	if err := tx.QueryRow(ctx, `
+		SELECT amount, currency FROM payment_orders
+		WHERE id = $1 AND client_id = $2 AND result = 'SUCCEEDED'
+	`, paymentID, client).Scan(&amount, &currency); err != nil {
+		t.Fatalf("refund migration: interrupted sample payment snapshot read failed (%s)", us1SQLState(err))
+	}
+	refundID := payment.NewUUIDv4()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO refund_orders
+			(id, client_id, refund_order_no, payment_order_id, amount, currency, result, registered_at, confirmed_at)
+		VALUES ($1, $2, $3, $4, $5, $6, 'UNKNOWN', clock_timestamp(), NULL)
+	`, refundID, client, orderNo, paymentID, amount, currency); err != nil {
+		t.Fatalf("refund migration: interrupted refund registration failed (%s)", us1SQLState(err))
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO mock_refund_transactions
+			(refund_id, payment_order_id, amount, currency, result, decided_at)
+		VALUES ($1, $2, $3, $4, 'SUCCEEDED', clock_timestamp())
+	`, refundID, paymentID, amount, currency); err != nil {
+		t.Fatalf("refund migration: interrupted Mock success seed failed (%s)", us1SQLState(err))
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("refund migration: interrupted refund seed commit failed (%s)", us1SQLState(err))
+	}
+	return refundID
+}
+
 type refundMigrationRefundFact struct {
 	id, client, paymentID, orderNo, currency, result string
 	amount                                           int64
@@ -1286,6 +1508,16 @@ func refundMigrationReadMock(t *testing.T, pool *pgxpool.Pool, refundID string) 
 	return fact, true
 }
 
+func mustRefundMigrationMock(t *testing.T, pool *pgxpool.Pool, refundID string) refundMigrationMockFact {
+	t.Helper()
+
+	fact, ok := refundMigrationReadMock(t, pool, refundID)
+	if !ok {
+		t.Fatalf("refund migration: persisted Mock fact for %s is missing", refundID)
+	}
+	return fact
+}
+
 func refundMigrationRequireRefundFact(t *testing.T, got refundMigrationRefundFact, want refundMigrationRefundFact) {
 	t.Helper()
 
@@ -1303,6 +1535,20 @@ func refundMigrationRequireRefundFact(t *testing.T, got refundMigrationRefundFac
 	}
 }
 
+// refundMigrationRequireRefundRegistrationUnchanged compares only the
+// immutable registration fields. It is used for the interrupted UNKNOWN sample
+// after the new version legitimately changes its result to SUCCEEDED and fills
+// confirmed_at through the ordinary query recovery path.
+func refundMigrationRequireRefundRegistrationUnchanged(t *testing.T, got, want refundMigrationRefundFact) {
+	t.Helper()
+
+	if got.id != want.id || got.client != want.client || got.paymentID != want.paymentID ||
+		got.orderNo != want.orderNo || got.amount != want.amount ||
+		got.currency != want.currency || !got.registeredAt.Equal(want.registeredAt) {
+		t.Fatalf("refund migration: refund registration changed: got %+v want %+v", got, want)
+	}
+}
+
 func refundMigrationRequireMockFact(t *testing.T, got refundMigrationMockFact, want refundMigrationMockFact) {
 	t.Helper()
 
@@ -1313,6 +1559,10 @@ func refundMigrationRequireMockFact(t *testing.T, got refundMigrationMockFact, w
 	}
 }
 
+// refundMigrationCounts is read from persisted rows, not from a store receipt.
+// effects and mockSuccesses are intentionally the same SUCCEEDED Mock-fact
+// count: a persisted successful Mock decision is the Mock-side effect. They
+// remain separate fields for readability and must always be expected to match.
 type refundMigrationCounts struct {
 	registered, effects, mockFacts, mockSuccesses int
 }

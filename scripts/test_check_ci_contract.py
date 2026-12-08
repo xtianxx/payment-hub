@@ -3764,7 +3764,7 @@ class ManifestContractTests(unittest.TestCase):
 class BindingContractTests(unittest.TestCase):
     def test_real_binding_inventory_passes(self):
         self.assertEqual(MOD.check_binding_inventory(), [])
-        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 43)
+        self.assertEqual(len(CI_MOD.DB_REQUIRED_TEST_KEYS), 52)
         self.assertEqual(
             tuple(CI_MOD.DB_REQUIRED_TEST_KEYS),
             tuple(DB_MOD.REQUIRED_TEST_PACKAGES),
@@ -3796,12 +3796,21 @@ class BindingContractTests(unittest.TestCase):
                 "TestRefundRecovery",
                 "TestRefundLateRequest",
                 "TestRefundMigrationRecovery",
+                "TestRefundNotificationSchema",
+                "TestRefundNotificationOutbox",
+                "TestRefundNotificationConfirmation",
+                "TestRefundNotificationAttempts",
+                "TestRefundNotificationInspect",
+                "TestRefundNotificationReceiverIntegration",
+                "TestRefundNotificationResult",
+                "TestRefundNotificationRecovery",
+                "TestRefundNotificationDeliveryRecovery",
             ),
         )
         self.assertIn("TestCrossEntrySecurity", CI_MOD.DB_REQUIRED_TEST_KEYS)
         self.assertEqual(
             CI_MOD.DB_REQUIRED_TEST_KEYS[-1],
-            "TestRefundMigrationRecovery",
+            "TestRefundNotificationDeliveryRecovery",
         )
         self.assertEqual(
             DB_MOD.REQUIRED_TEST_PACKAGES["TestHTTPDemo"],
@@ -3850,6 +3859,36 @@ class BindingContractTests(unittest.TestCase):
             ("TestRefundRecovery", "payment-hub/tests"),
             ("TestRefundLateRequest", "payment-hub/tests"),
             ("TestRefundMigrationRecovery", "payment-hub/tests"),
+            (
+                "TestRefundNotificationSchema",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestRefundNotificationOutbox",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestRefundNotificationConfirmation",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestRefundNotificationAttempts",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestRefundNotificationInspect",
+                "payment-hub/internal/postgres",
+            ),
+            (
+                "TestRefundNotificationReceiverIntegration",
+                "payment-hub/tests/harness",
+            ),
+            ("TestRefundNotificationResult", "payment-hub/tests"),
+            ("TestRefundNotificationRecovery", "payment-hub/tests"),
+            (
+                "TestRefundNotificationDeliveryRecovery",
+                "payment-hub/tests",
+            ),
         ):
             with self.subTest(name=name):
                 self.assertEqual(
@@ -4137,7 +4176,7 @@ class SummaryContractTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, output)
                 self.assertIn(bindings[name], output)
-        self.assertEqual(len(keys), 43)
+        self.assertEqual(len(keys), 52)
         ordered = [
             line[len("- ") :]
             for line in output.splitlines()
@@ -4183,6 +4222,15 @@ class SummaryContractTests(unittest.TestCase):
             "TestRefundRecovery",
             "TestRefundLateRequest",
             "TestRefundMigrationRecovery",
+            "TestRefundNotificationSchema",
+            "TestRefundNotificationOutbox",
+            "TestRefundNotificationConfirmation",
+            "TestRefundNotificationAttempts",
+            "TestRefundNotificationInspect",
+            "TestRefundNotificationReceiverIntegration",
+            "TestRefundNotificationResult",
+            "TestRefundNotificationRecovery",
+            "TestRefundNotificationDeliveryRecovery",
         ):
             with self.subTest(us2=name):
                 self.assertIn(name, output)

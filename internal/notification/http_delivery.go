@@ -94,9 +94,10 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// deliverAttempt performs one registered attempt. The returned bool means the
-// worker was cancelled while waiting; in that case no outcome is asserted and
-// recovery is left to the persisted original deadline.
+// deliverAttempt validates and encodes one payment notification, then delegates
+// to the shared raw-body HTTP core. The returned bool means the worker was
+// cancelled while waiting; in that case no outcome is asserted and recovery is
+// left to the persisted original deadline.
 func deliverAttempt(
 	ctx context.Context,
 	client *http.Client,
@@ -111,7 +112,71 @@ func deliverAttempt(
 		clock = time.Now
 	}
 
-	deadline := attempt.Deadline
+	now := clock()
+	if attempt.Deadline.IsZero() || !now.Before(attempt.Deadline) {
+		return timeoutOutcome(attempt.Deadline, now), false
+	}
+	if err := validateMessage(attempt.Message); err != nil {
+		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
+	}
+	body, err := json.Marshal(attempt.Message)
+	if err != nil || len(body) > maxMessageBytes {
+		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
+	}
+	return deliverRawAttempt(ctx, client, destination, body, attempt.Message.NotificationID, attempt.Deadline, clock)
+}
+
+// deliverRefundAttempt validates and encodes one refund-success notification,
+// then delegates to the same raw-body HTTP core. It does not persist or settle
+// any database state.
+func deliverRefundAttempt(
+	ctx context.Context,
+	client *http.Client,
+	destination Destination,
+	message RefundMessage,
+	deadline time.Time,
+	clock func() time.Time,
+) (Outcome, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+
+	now := clock()
+	if deadline.IsZero() || !now.Before(deadline) {
+		return timeoutOutcome(deadline, now), false
+	}
+	if err := validateRefundMessage(message); err != nil {
+		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
+	}
+	body, err := json.Marshal(message)
+	if err != nil || len(body) > maxMessageBytes {
+		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
+	}
+	return deliverRawAttempt(ctx, client, destination, body, message.NotificationID, deadline, clock)
+}
+
+// deliverRawAttempt sends already validated and encoded notification bytes.
+// It owns the single constrained HTTP, signature, acknowledgement, and timing
+// path shared by payment and refund messages.
+func deliverRawAttempt(
+	ctx context.Context,
+	client *http.Client,
+	destination Destination,
+	body []byte,
+	notificationID string,
+	deadline time.Time,
+	clock func() time.Time,
+) (Outcome, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+
 	now := clock()
 	if deadline.IsZero() || !now.Before(deadline) {
 		return timeoutOutcome(deadline, now), false
@@ -119,11 +184,7 @@ func deliverAttempt(
 	if err := ValidateDestination(destination); err != nil {
 		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
 	}
-	if err := validateMessage(attempt.Message); err != nil {
-		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
-	}
-	body, err := json.Marshal(attempt.Message)
-	if err != nil || len(body) > maxMessageBytes {
+	if len(body) == 0 || len(body) > maxMessageBytes {
 		return Outcome{FinishedAt: now.UTC(), Failure: FailureConfiguration}, false
 	}
 
@@ -190,7 +251,7 @@ func deliverAttempt(
 	if !receivedAt.Before(deadline) {
 		return timeoutOutcome(deadline, receivedAt), false
 	}
-	if !decodeAck(acknowledgement, attempt.Message.NotificationID) {
+	if !decodeAck(acknowledgement, notificationID) {
 		return Outcome{FinishedAt: receivedAt.UTC(), Failure: FailureInvalidAck}, false
 	}
 	return Outcome{FinishedAt: receivedAt.UTC(), Confirmed: true}, false

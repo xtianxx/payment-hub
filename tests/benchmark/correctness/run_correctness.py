@@ -61,6 +61,7 @@ MIGRATION_SQL_NAMES = (
     "00003_create_result_handling_records.sql",
     "00004_create_payment_notifications.sql",
     "00005_create_refunds.sql",
+    "00006_create_refund_notifications.sql",
 )
 K6_REQUIRED_VERSION = "v2.4.0"
 RECORD_MARKER = "CORRECTNESS_RECORD "

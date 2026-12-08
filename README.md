@@ -26,7 +26,7 @@ TMPDIR="$root" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
   && printf '镜像记录：%s\n' "$root/images/artifacts/build-record.json"
 ```
 
-首次准备可能下载构建依赖，但不访问支付渠道。确认镜像验收报告通过后，把上面的记录路径填入[演示手册第 1 节](docs/mock-refund-demo-guide.md#1-准备一对本地镜像)的 `record`，再在同一个 Bash 终端执行[第 2 节](docs/mock-refund-demo-guide.md#2-启动迁移并走完-http-闭环)的命令。演示会启动独立 PostgreSQL、应用迁移 `1–5`、等待 `/readyz`，最后只清理本次 Compose 项目。
+首次准备可能下载构建依赖，但不访问支付渠道。确认镜像验收报告通过后，把上面的记录路径填入[演示手册第 1 节](docs/mock-refund-demo-guide.md#1-准备一对本地镜像)的 `record`，再在同一个 Bash 终端执行[第 2 节](docs/mock-refund-demo-guide.md#2-启动迁移并走完-http-闭环)的命令。演示会启动独立 PostgreSQL、应用迁移 `1–6`、等待 `/readyz`，最后只清理本次 Compose 项目。退款通知默认关闭，可按[手册第 5 节](docs/mock-refund-demo-guide.md#5-单独启用与核对退款成功通知)单独启用。
 
 若镜像入口在准备 Go 模块时失败，而本机已有固定基础镜像，可复用下一节成功准备的 `$dbroot`：把镜像命令的 `--cache-dir` 改为 `"$dbroot"`、省略 `--prepare-inputs`，并为这次重跑使用新的空产物目录。这样仍会执行镜像验收，不会把准备失败当作通过。
 
