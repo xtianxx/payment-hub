@@ -34,6 +34,7 @@ COPY migrations/00001_create_payment_orders.sql \
      migrations/00003_create_result_handling_records.sql \
      migrations/00004_create_payment_notifications.sql \
      migrations/00005_create_refunds.sql \
+     migrations/00006_create_refund_notifications.sql \
      /migrations/
 COPY deploy/goose-entrypoint.sh /usr/local/bin/goose-entrypoint
 

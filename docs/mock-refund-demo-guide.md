@@ -141,7 +141,7 @@ use_demo_images
 )
 ```
 
-迁移服务须退出 `0` 并输出 `"status":"ok"`；本版应用启动会检查迁移 1–5。若迁移超时，演示不启动应用，退出处理会尝试回收本轮的一次性容器及其所属项目资源。演示退出 `0` 且看到上述各行才算当轮通过。`201` 仅表示新登记，是否退款成功要看 `refund.result`；发起端不传退款金额，示例的 100 分来自原支付。HTTP 复用同一个退款 ID 证明调用方看到的是同一笔退款，不能单独证明底层只产生了一次退款效果。
+迁移服务须退出 `0` 并输出 `"status":"ok"`；当前应用启动会检查迁移 1–6。若迁移超时，演示不启动应用，退出处理会尝试回收本轮的一次性容器及其所属项目资源。演示退出 `0` 且看到上述各行才算当轮通过。`201` 仅表示新登记，是否退款成功要看 `refund.result`；发起端不传退款金额，示例的 100 分来自原支付。HTTP 复用同一个退款 ID 证明调用方看到的是同一笔退款，不能单独证明底层只产生了一次退款效果。
 
 ## 3. 验收并发防重与结果不明
 
@@ -167,4 +167,44 @@ use_demo_images
 
 原单查询的建议适用于保留原库的接入环境。第 2 节退出会销毁临时示例数据；重新运行是全新演示，不是恢复旧单。要复现并检查恢复，使用第 3 节的隔离夹具。
 
-完整字段和状态规则见[退款 HTTP 契约](../specs/004-mock-full-refund/contracts/http-api.md)。本手册不替代 CI 配对镜像验收，不覆盖真实渠道、退款通知、部分退款、对账或生产环境。
+完整字段和状态规则见[退款 HTTP 契约](../specs/004-mock-full-refund/contracts/http-api.md)。
+
+## 5. 单独启用与核对退款成功通知
+
+第 2 节的 Compose 演示未传入通知配置，因此只验收退款 HTTP 闭环，不会发送退款通知。需要演示通知时，用迁移到版本 6 的隔离库启动一个本地 Hub，并在 **Hub 所在网络**准备回环 HTTP Mock 接收端。容器内的 `127.0.0.1` 不是宿主机；不要把连接不到的宿主机地址写进容器配置。下面是传给 Hub 进程的配置示例，密钥为隔离演示用占位值：
+
+```bash
+export PAYMENT_HUB_REFUND_NOTIFICATION_DESTINATIONS='{"refund-demo":{"url":"http://127.0.0.1:18082/refund","key":"demo-only-refund-notify-key"}}'
+```
+
+留空或不设置即关闭。若同时启用支付通知，两个地址可不同，也可显式写成同一地址；不填写退款地址不会继承支付地址。同一接入方两类通知共用签名密钥：支付通知已配置时，退款可省略 `key` 以沿用本方的密钥；只开启退款通知时必须显式配置。签名密钥不是 API Key，也不能跨接入方共享。共址接收端按[通知契约](../specs/005-mock-refund-notification/contracts/notification-http.md)分别验签并校验消息；旧支付通知仍为四字段。
+
+若复用已有退款的版本 5 隔离库，先停止所有能确认退款的旧 Hub，再用新版配对迁移镜像升级到版本 6。不要让旧实例混跑：已启动的旧 Hub 不会因账本更新而自动退出，仍可能确认退款但不生成通知。版本 6 不会为历史已成功的退款补发。
+
+如果运行角色与迁移角色分离，迁移不会自动给运行角色授权。在启动新版并启用通知前，由管理角色将下列权限授给现有的受限运行角色（将 `hub_runtime` 替换为该隔离库的实际角色名）；原有业务表权限不变。不授予待发表的全列 `UPDATE`、`DELETE` 或 `TRUNCATE`：
+
+```sql
+GRANT SELECT, INSERT ON public.refund_notifications TO hub_runtime;
+GRANT UPDATE (
+    status, attempt_count, next_attempt_at, current_attempt_number,
+    current_attempt_registered_at, current_attempt_deadline,
+    current_attempt_finished_at, current_attempt_confirmed,
+    last_failure, updated_at, confirmed_at
+) ON public.refund_notifications TO hub_runtime;
+```
+
+就绪检查通过并不等于这些权限已授予；缺少写权限时，需要生成待发记录的退款确认会整体回滚。升级后不能只换回旧应用镜像：旧版拒绝在版本 6 账本上重新启动。若只需停止新通知，保留新版配对与版本 6，按关闭配置重启；这不会删除待发记录或回退数据库。
+
+准备独立的原支付和退款关联后，核对首次确认成功的退款收到 `refund.succeeded`，消息里的退款 ID、单号和原支付与原单查询一致，接收端可靠处理后回显原通知 ID。可按[退款通知验收指南](../specs/005-mock-refund-notification/quickstart.md)执行：`TestRefundNotificationResult/production_app_wiring` 用常规 `app.Run`、真实 HTTP 和隔离数据库分别验证仅开退款和支付／退款共址；恢复、重试及去重由 `TestRefundNotificationRecovery` 和 `TestRefundNotificationDeliveryRecovery` 验证。验证配对镜像时使用当前源码同轮构建和验收记录；核对报告中的清理结果，只回收本轮资源。
+
+维护者可在隔离数据库以只读权限执行下列查询，将 `$1` 绑定为 Hub 退款 ID。应用内部对应 `RefundStore.InspectRefundNotification`，没有公开诊断接口：
+
+```sql
+SELECT id AS notification_id, attempt_count, status, last_failure
+FROM refund_notifications
+WHERE refund_id = $1;
+```
+
+无记录不证明退款失败；`attempt_count` 统计登记，不是网络请求数。`EXHAUSTED` 表示「送达未确认」，不是「接入方未收到」。`last_failure` 为空表示没有可靠获知的原因；后续中断不覆盖之前可靠获知的脱敏类别。排查不输出签名、密钥或完整报文。
+
+本手册不替代 CI 配对镜像验收，不覆盖真实渠道、部分退款、对账或生产环境。

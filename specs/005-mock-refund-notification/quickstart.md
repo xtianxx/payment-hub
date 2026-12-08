@@ -1,6 +1,6 @@
 # 验收指南：Mock 退款结果通知
 
-**状态**：计划阶段。以下是实现后的执行与判定口径，不是本次已执行的测试结果。新增用例的准确标识和退款通知配置示例由实现交付补齐；不能用现有基线场景冒充本期验收。
+本文提供验收入口与判定口径，不是已执行的测试报告。以当轮实际退出状态、测试事件和脱敏报告为准。
 
 **依据**：[规格](spec.md)、[计划](plan.md)、[数据模型](data-model.md)、[通知 HTTP 契约](contracts/notification-http.md)。
 
@@ -10,9 +10,7 @@
 
 为两个接入方准备不同的模拟通知密钥与独立的订单关联；允许退款单号重复，原支付和 Hub 退款 ID 要能区分。接收端的关联数据独立于待验消息建立。双 Hub 场景让两个实例查询同一数据库，使用相同的接入方退款通知启用配置；用测试装配或受控停点限制实际投递为单实例，不能靠关闭某个确认者的接入方退款通知来限制投递。
 
-正常演示沿用[原支付与全额退款演示](../../docs/mock-refund-demo-guide.md)的支付、退款、原参重提和查询步骤。使用独立启用的退款通知配置及模拟接收端，核对只有 `SUCCEEDED` 产生退款通知。配置字段和启动示例以实现后的契约与文档为准，不改变原退款请求。
-
-仅完成 US1 时，首发和回执只在受控测试装配中演示，不从常规 Hub 启动退款投递循环。完成恢复、有限重试、持久去重及定向验证，再用常规启动方式做端到端验收。
+业务步骤沿用[原支付与全额退款演示](../../docs/mock-refund-demo-guide.md)。退款通知默认关闭；本地启用方法、回环地址限制和只读查法见该手册的[退款通知小节](../../docs/mock-refund-demo-guide.md#5-单独启用与核对退款成功通知)。启用不改变原退款请求。故障和双 Hub 场景使用受控测试装配，不把停点接入普通运行配置。
 
 ## 2. 验收矩阵
 
@@ -34,13 +32,25 @@
 
 从仓库根目录使用[现有开发验证入口](../../docs/development.md)。`GO` 指向已准备的 Go 可执行文件；`CACHE`、`DB_OUT`、`IMAGE_OUT` 使用仓库外绝对路径，两个产物目录分别为本轮新建目录。新迁移须使用同源配对镜像，不复用旧标签伪装为已验收镜像。
 
+实现前置核对（T001）：本地 Go `1.27.4`、Docker 服务及 Compose 可用。定向验证使用既有已准备的仓库外模块缓存与同轮新建的证据目录，不将缓存或证据写入 Git。数据库验证使用隔离运行角色及独立迁移角色；新迁移需要同时进入镜像 `COPY`、门禁迁移清单及镜像输入摘要，保留固定的旧退款迁移验证基线。
+
 ```sh
 "$GO" test -count=1 ./internal/notification ./internal/app
 bash scripts/check.sh --scope db --go "$GO" --cache-dir "$CACHE" --artifact-root "$DB_OUT"
 python3 -B scripts/build-images.py --go "$GO" --cache-dir "$CACHE" --artifact-root "$IMAGE_OUT"
 ```
 
-- 定向用例负责协议、应用生命周期和兼容性快速反馈；数据库门禁负责真实事务与进程故障证据，保留既有支付通知和退款并发／恢复用例。实现时把本期用例加入现有必跑映射，验收时核对实际测试事件，不把未注册或跳过当作成功。
+- 数据库入口不准备缺失镜像。需要准备本轮迁移镜像时，先用 `scripts/check-db-foundation.py` 的 `--prepare-images --cleanup-owned-resources`，使用同一 Go 和缓存及独立产物目录；首次缺失模块时另按该脚本的 `--download-modules` 边界准备。只清理本轮资源。
+- 定向测试中，`TestRefundWorker*` 校验 HTTP 边界，`TestRefundNotificationLifecycle` 校验两个循环的启停与隔离。测试结果按实际运行的用例名核对。
+- 数据库门禁核对下表的退款通知用例，以及既有支付通知 `TestPaymentNotificationResult`、`TestPaymentNotificationRecovery`、`TestPaymentNotificationIsolation` 和退款 `TestRefundSchema`、`TestRefundConcurrency`、`TestRefundRecovery`、`TestRefundMigrationRecovery` 等回归。以 `db-foundation.json` 的 `tests.required_test_results` 和实际测试事件为准；未注册、未运行或跳过不算成功。
 - 配对镜像验收核对应用和迁移镜像来自同一源码及当前迁移集合，核对实际验收和清理报告。它不能替代上述数据库故障用例。
 - 维护者在隔离库按 Hub 退款 ID 只读核对通知 ID、登记次数、投递状态及最近一次可靠获知的脱敏失败类别。无记录不证明退款失败；登记数不等于实发数。「送达未确认」仅表示没有可靠保存有效回执。
 - 交付者记录实际命令、退出码、运行 ID、结果产物位置，以及未执行或未验证项和各自原因，最后核对临时资源已回收。报告只保留必要脱敏标识和计数，不记录密钥、签名、DSN 或完整通知报文。不把真实渠道、生产部署或吞吐承诺纳入首版验收。
+
+| 数据库用例 | 核对重点 |
+|---|---|
+| `TestRefundNotificationSchema`、`TestRefundNotificationOutbox`、`TestRefundNotificationConfirmation` | 版本 6 的约束与最小权限；确认和待发同事务；失败及提交不明时无部分提交。 |
+| `TestRefundMigrationRecovery` | 在真实版本 5 库保留已有退款和 Mock 事实，应用版本 6 后核对原事实未改、待发表为空；启用通知后，历史成功不补发，历史 `UNKNOWN` 首次查回成功只投递并确认一条。 |
+| `TestRefundNotificationResult`、`TestRefundNotificationRecovery` | 触发范围、接入方隔离、首次投递前重启、查回和双 Hub 确认。`TestRefundNotificationResult/production_app_wiring` 用常规 `app.Run`、真实 HTTP 和隔离数据库核对仅开退款和支付／退款共址。 |
+| `TestRefundNotificationAttempts`、`TestRefundNotificationDeliveryRecovery` | 持久期限、结案、有限重试和进程中断。重试间隔用受控时钟核对持久时间；实发次数由真实回环 HTTP 观测。 |
+| `TestRefundNotificationReceiverIntegration`、`TestRefundNotificationInspect` | 验签与关联、持久去重、拒收异义、只读脱敏排查与未知原因。 |

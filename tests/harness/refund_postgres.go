@@ -5,7 +5,7 @@ package harness
 // Refund-lane PostgreSQL fixtures. The launcher creates two run-owned
 // databases in the same isolated container:
 //
-//   - the ordinary refund database is migrated through 00005 and is reached by
+//   - the ordinary refund database is migrated through 00006 and is reached by
 //     two Hub processes through a restricted login;
 //   - the migration scenario database stays at 00004-1.4 and has its own
 //     restricted login plus a management DSN used only by test maintenance.
@@ -28,6 +28,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"payment-hub/internal/payment"
 )
 
 const (
@@ -52,6 +54,73 @@ var (
 	errRefundRoleTarget     = errors.New("refund database URL must use the restricted run role")
 	errRefundMigrationRole  = errors.New("migration management URL must not use the restricted run role")
 )
+
+const retirePendingRefundNotificationFixturesSQL = `UPDATE refund_notifications
+	SET status = 'EXHAUSTED',
+	    attempt_count = 3,
+	    next_attempt_at = NULL,
+	    current_attempt_number = 3,
+	    current_attempt_registered_at = COALESCE(current_attempt_registered_at, created_at),
+	    current_attempt_deadline = COALESCE(
+	        current_attempt_deadline,
+	        COALESCE(current_attempt_registered_at, created_at) + interval '3 seconds'
+	    ),
+	    current_attempt_finished_at = COALESCE(
+	        current_attempt_deadline,
+	        COALESCE(current_attempt_registered_at, created_at) + interval '3 seconds'
+	    ),
+	    current_attempt_confirmed = FALSE,
+	    confirmed_at = NULL,
+	    updated_at = GREATEST(
+	        updated_at,
+	        COALESCE(
+	            current_attempt_deadline,
+	            COALESCE(current_attempt_registered_at, created_at) + interval '3 seconds'
+	        )
+	    )
+	WHERE client_id = ANY($1::text[])
+	  AND status = 'PENDING'`
+
+// RetirePendingRefundNotificationFixtures is test-fixture isolation only. It
+// runs during cleanup on a harness-validated, isolated refund pool and turns
+// still-PENDING notifications belonging to the supplied fixture client IDs into
+// a synthetic EXHAUSTED terminal state. This keeps a later global
+// RegisterNext call from claiming a previous root's fixture; it is never
+// verification evidence for a real attempt sequence. Identity columns and
+// already-terminal rows are left untouched, identity is not guessed, no row is
+// deleted, and no failure category is invented (the existing last_failure is
+// preserved). The cleanup is registered after the earlier pool-close cleanup,
+// so its bounded work runs first.
+func RetirePendingRefundNotificationFixtures(t testing.TB, pool *pgxpool.Pool, clientIDs ...string) {
+	t.Helper()
+	if pool == nil {
+		t.Fatalf("refund notification fixture retirement requires a validated refund pool")
+	}
+	if len(clientIDs) == 0 {
+		t.Fatalf("refund notification fixture retirement requires at least one client ID")
+	}
+
+	unique := make([]string, 0, len(clientIDs))
+	seen := make(map[string]struct{}, len(clientIDs))
+	for _, clientID := range clientIDs {
+		if clientID == "" || payment.ValidateClientID(clientID) != nil {
+			t.Fatalf("refund notification fixture retirement client ID is invalid")
+		}
+		if _, exists := seen[clientID]; exists {
+			continue
+		}
+		seen[clientID] = struct{}{}
+		unique = append(unique, clientID)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupBudget)
+		defer cancel()
+		if _, err := pool.Exec(ctx, retirePendingRefundNotificationFixturesSQL, unique); err != nil {
+			t.Errorf("refund notification fixture retirement failed (%s)", postgresErrorCategory(err))
+		}
+	})
+}
 
 // OpenRefundPostgresPool validates and opens the ordinary refund database with
 // the launcher-provided restricted runtime role. Tests should derive the Hub

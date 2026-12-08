@@ -486,12 +486,13 @@ func TestRefundSchema(t *testing.T) {
 
 	t.Run("indexes and trigger presence", func(t *testing.T) {
 		refundIndexes := refundTestLoadIndexes(t, pool, "refund_orders")
-		if len(refundIndexes) != 4 {
-			t.Fatalf("refund_orders: expected 4 indexes, got %d", len(refundIndexes))
+		if len(refundIndexes) != 5 {
+			t.Fatalf("refund_orders: expected 5 indexes, got %d", len(refundIndexes))
 		}
 		refundTestRequireIndex(t, refundIndexes, "refund_orders_pkey", true, true, []string{"id"})
 		refundTestRequireIndex(t, refundIndexes, refundOrdersClientRefundKey, true, false, []string{"client_id", "refund_order_no"})
 		refundTestRequireIndex(t, refundIndexes, "refund_orders_identity_snapshot_key", true, false, []string{"id", "payment_order_id", "amount", "currency"})
+		refundTestRequireIndex(t, refundIndexes, "refund_orders_notification_identity_key", true, false, []string{"id", "client_id", "refund_order_no", "payment_order_id", "result"})
 		active := refundTestRequireIndex(t, refundIndexes, refundOrdersPaymentActiveKey, true, false, []string{"payment_order_id"})
 		if active.predicate == "" || !strings.Contains(active.predicate, "UNKNOWN") || !strings.Contains(active.predicate, "SUCCEEDED") {
 			t.Fatalf("refund active unique index predicate must cover UNKNOWN and SUCCEEDED, got %q", active.predicate)

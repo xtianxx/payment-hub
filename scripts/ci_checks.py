@@ -487,6 +487,18 @@ DB_REQUIRED_TEST_KEYS = (
     "TestRefundRecovery",
     "TestRefundLateRequest",
     "TestRefundMigrationRecovery",
+    # Refund notification roots, appended after the refund lanes so the
+    # original payment-notification and refund concurrency/recovery entries
+    # keep their order. Child-only helpers are never registered.
+    "TestRefundNotificationSchema",
+    "TestRefundNotificationOutbox",
+    "TestRefundNotificationConfirmation",
+    "TestRefundNotificationAttempts",
+    "TestRefundNotificationInspect",
+    "TestRefundNotificationReceiverIntegration",
+    "TestRefundNotificationResult",
+    "TestRefundNotificationRecovery",
+    "TestRefundNotificationDeliveryRecovery",
 )
 DB_PACKAGE_KEYS = (
     "internal/postgres",

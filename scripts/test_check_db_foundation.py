@@ -100,6 +100,17 @@ REFUND_REQUIRED_TEST_PACKAGE = {
     "TestRefundLateRequest": TESTS_PACKAGE,
     "TestRefundMigrationRecovery": TESTS_PACKAGE,
 }
+REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE = {
+    "TestRefundNotificationSchema": POSTGRES_PACKAGE,
+    "TestRefundNotificationOutbox": POSTGRES_PACKAGE,
+    "TestRefundNotificationConfirmation": POSTGRES_PACKAGE,
+    "TestRefundNotificationAttempts": POSTGRES_PACKAGE,
+    "TestRefundNotificationInspect": POSTGRES_PACKAGE,
+    "TestRefundNotificationReceiverIntegration": HARNESS_PACKAGE,
+    "TestRefundNotificationResult": TESTS_PACKAGE,
+    "TestRefundNotificationRecovery": TESTS_PACKAGE,
+    "TestRefundNotificationDeliveryRecovery": TESTS_PACKAGE,
+}
 REQUIRED_TEST_PACKAGE = {
     REQUIRED_INTEGRATION_TEST: HARNESS_PACKAGE,
     T020_REQUIRED_INTEGRATION_TEST: HARNESS_PACKAGE,
@@ -138,6 +149,7 @@ REQUIRED_TEST_PACKAGE = {
     NOTIFICATION_REGISTERED_CRASH: HARNESS_PACKAGE,
     NOTIFICATION_CROSS_ORDER: HARNESS_PACKAGE,
     **REFUND_REQUIRED_TEST_PACKAGE,
+    **REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE,
 }
 NOTIFICATION_REQUIRED_TEST_PACKAGE = {
     name: REQUIRED_TEST_PACKAGE[name]
@@ -304,6 +316,13 @@ def notification_required_pass_output():
     )
 
 
+def refund_notification_required_pass_output():
+    return "".join(
+        required_pass_output(name)
+        for name in REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE
+    )
+
+
 def all_required_pass_output():
     return (
         pr3_required_pass_output()
@@ -314,6 +333,7 @@ def all_required_pass_output():
         + required_pass_output(HTTP_DEMO)
         + notification_required_pass_output()
         + "".join(required_pass_output(name) for name in REFUND_REQUIRED_TEST_PACKAGE)
+        + refund_notification_required_pass_output()
     )
 
 
@@ -355,6 +375,10 @@ def roots_only_required_pass_output():
         + required_root_pass_output(NOTIFICATION_REGISTERED_CRASH)
         + required_root_pass_output(NOTIFICATION_CROSS_ORDER)
         + "".join(required_root_pass_output(name) for name in REFUND_REQUIRED_TEST_PACKAGE)
+        + "".join(
+            required_root_pass_output(name)
+            for name in REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE
+        )
     )
 
 
@@ -1323,10 +1347,14 @@ class CheckDBFoundationMockTests(unittest.TestCase):
 
     def test_notification_required_bindings_are_exact_and_ordered(self):
         expected_names = tuple(NOTIFICATION_REQUIRED_TEST_PACKAGE)
+        refund_notification_count = len(
+            REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE
+        )
         self.assertEqual(
             tuple(MOD.REQUIRED_TEST_PACKAGES)[
-                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE):
-                -len(REFUND_REQUIRED_TEST_PACKAGE)
+                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE)
+                - refund_notification_count:
+                -len(REFUND_REQUIRED_TEST_PACKAGE) - refund_notification_count
             ],
             expected_names,
         )
@@ -1423,6 +1451,98 @@ class CheckDBFoundationMockTests(unittest.TestCase):
                 self.assertEqual(required.get(target), "missing")
                 self.assertIn("required-test-missing", problems)
 
+    def test_refund_notification_required_bindings_are_exact_and_ordered(self):
+        expected_names = tuple(REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE)
+        keys = tuple(MOD.REQUIRED_TEST_PACKAGES)
+        self.assertEqual(keys[-len(expected_names):], expected_names)
+        self.assertEqual(
+            keys[
+                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE):
+                -len(expected_names)
+            ],
+            tuple(REFUND_REQUIRED_TEST_PACKAGE),
+        )
+        self.assertEqual(
+            keys[
+                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE)
+                - len(NOTIFICATION_REQUIRED_TEST_PACKAGE):
+                -len(expected_names) - len(REFUND_REQUIRED_TEST_PACKAGE)
+            ],
+            tuple(NOTIFICATION_REQUIRED_TEST_PACKAGE),
+        )
+        for name, package in REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    MOD.REQUIRED_TEST_PACKAGES.get(name), package
+                )
+                self.assertIn(name, CI_MOD.DB_REQUIRED_TEST_KEYS)
+        for helper in (
+            "TestRefundNotificationRecoveryChild",
+            "TestRefundNotificationDeliveryReceiverChild",
+            "TestRefundNotificationDeliveryHubChild",
+        ):
+            with self.subTest(helper=helper):
+                self.assertNotIn(helper, MOD.REQUIRED_TEST_PACKAGES)
+                self.assertNotIn(helper, CI_MOD.DB_REQUIRED_TEST_KEYS)
+
+    def test_refund_notification_parser_requires_each_new_root_individually(self):
+        stdout = PACKAGE_OK_OUTPUT + all_required_pass_output()
+        for name in REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE:
+            with self.subTest(name=name):
+                required, problems = (
+                    self.launcher._parse_required_test_results(
+                        without_test_events(stdout, name)
+                    )
+                )
+                self.assertEqual(required.get(name), "missing")
+                self.assertIn("required-test-missing", problems)
+
+    def test_refund_notification_parser_rejects_attribution_errors(self):
+        for target, package in REFUND_NOTIFICATION_REQUIRED_TEST_PACKAGE.items():
+            wrong_package = (
+                HARNESS_PACKAGE
+                if package != HARNESS_PACKAGE
+                else TESTS_PACKAGE
+            )
+            for action in ("skip", "fail"):
+                with self.subTest(target=target, action=action):
+                    required, problems = (
+                        self.launcher._parse_required_test_results(
+                            replace_test_terminal(
+                                PACKAGE_OK_OUTPUT
+                                + all_required_pass_output(),
+                                package,
+                                target,
+                                action,
+                            )
+                        )
+                    )
+                    self.assertEqual(required.get(target), action)
+                    self.assertIn("required-test-" + action, problems)
+            with self.subTest(target=target, action="wrong-package"):
+                stdout = without_test_events(
+                    PACKAGE_OK_OUTPUT + all_required_pass_output(), target
+                )
+                stdout += json_event("run", wrong_package, target)
+                stdout += json_event(
+                    "pass", wrong_package, target, elapsed=0.01
+                )
+                required, problems = (
+                    self.launcher._parse_required_test_results(stdout)
+                )
+                self.assertEqual(required.get(target), "wrong-package")
+                self.assertIn("required-test-wrong-package", problems)
+            with self.subTest(target=target, action="duplicate"):
+                stdout = PACKAGE_OK_OUTPUT + all_required_pass_output()
+                stdout += json_event("run", package, target)
+                stdout += json_event(
+                    "pass", package, target, elapsed=0.01
+                )
+                required, _ = self.launcher._parse_required_test_results(
+                    stdout
+                )
+                self.assertEqual(required.get(target), "duplicate")
+
     def test_us1_parser_requires_new_storage_and_mock_roots(self):
         required, problems = self.launcher._parse_required_test_results(
             PACKAGE_OK_OUTPUT + pr3_required_pass_output()
@@ -1463,7 +1583,7 @@ class CheckDBFoundationMockTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(required.get(name), "pass")
 
-    def test_parser_accepts_all_forty_three_required_entries(self):
+    def test_parser_accepts_all_current_required_entries(self):
         _, problems = self.launcher._parse_test_output(
             PACKAGE_OK_OUTPUT + all_required_pass_output(), "", 0
         )
@@ -2621,7 +2741,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         role["attempted"] = True
         role["created"] = True
 
-    def test_image_and_source_manifests_include_00005(self):
+    def test_image_and_source_manifests_include_00006(self):
         self.assertEqual(
             MOD.MIGRATION_SQL_NAMES,
             (
@@ -2630,6 +2750,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
                 "00003_create_result_handling_records.sql",
                 "00004_create_payment_notifications.sql",
                 "00005_create_refunds.sql",
+                "00006_create_refund_notifications.sql",
             ),
         )
         self.assertEqual(
@@ -2642,17 +2763,18 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
                 "migrations/00003_create_result_handling_records.sql",
                 "migrations/00004_create_payment_notifications.sql",
                 "migrations/00005_create_refunds.sql",
+                "migrations/00006_create_refund_notifications.sql",
             ),
         )
         self.assertIn(
-            "migrations/00005_create_refunds.sql",
+            "migrations/00006_create_refund_notifications.sql",
             MOD.SOURCE_MANIFEST_EXPLICIT,
         )
         self.assertEqual(
             MOD.SOURCE_MANIFEST_EXPLICIT[-1],
-            "migrations/00005_create_refunds.sql",
+            "migrations/00006_create_refund_notifications.sql",
         )
-        self.assertEqual(MOD.REFUND_ORDINARY_MIGRATION_VERSION, 5)
+        self.assertEqual(MOD.REFUND_ORDINARY_MIGRATION_VERSION, 6)
         self.assertEqual(MOD.REFUND_MIGRATION_SCENARIO_VERSION, 4)
 
     def test_refund_environment_names_and_targets_are_explicit(self):
@@ -3020,6 +3142,12 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
             "GRANT SELECT ON goose_db_version",
             "GRANT SELECT, INSERT ON refund_orders",
             "GRANT UPDATE (result, confirmed_at) ON refund_orders",
+            "GRANT SELECT, INSERT ON refund_notifications",
+            "GRANT UPDATE (status, attempt_count, next_attempt_at, "
+            "current_attempt_number, current_attempt_registered_at, "
+            "current_attempt_deadline, current_attempt_finished_at, "
+            "current_attempt_confirmed, last_failure, updated_at, confirmed_at) "
+            "ON refund_notifications",
             "GRANT SELECT, INSERT ON mock_refund_transactions",
         ):
             with self.subTest(grant=grant):
@@ -3027,11 +3155,13 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         self.assertNotIn("GRANT DELETE", sql)
         self.assertNotIn("GRANT TRUNCATE", sql)
         self.assertNotIn("GRANT UPDATE ON refund_orders", sql)
+        self.assertNotIn("GRANT UPDATE ON refund_notifications", sql)
         self.assertNotIn(
             "GRANT UPDATE ON mock_refund_transactions", sql
         )
         for statement in MOD.REFUND_MIGRATION_LANE_GRANTS:
             self.assertNotIn("refund_orders", statement)
+            self.assertNotIn("refund_notifications", statement)
             self.assertNotIn("mock_refund_transactions", statement)
         self.assertTrue(
             any(
@@ -3039,6 +3169,43 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
                 for statement in MOD.REFUND_MIGRATION_LANE_GRANTS
             )
         )
+
+    def test_runtime_role_verification_covers_notification_delivery_columns(self):
+        captured = []
+
+        def fake_psql(stage, kind, database, user, password, sql, budget):
+            captured.append(sql)
+            statements = [line for line in sql.splitlines() if line.strip()]
+            return completed([], 0, "\n".join(["t"] * len(statements)) + "\n", "")
+
+        self.launcher._run_psql = mock.Mock(side_effect=fake_psql)
+        self.launcher._verify_refund_runtime_role()
+        self.assertEqual(len(captured), 1)
+        sql = captured[0]
+        for required in (
+            "'refund_notifications', 'SELECT'",
+            "'refund_notifications', 'INSERT'",
+            "'refund_notifications', 'status', 'UPDATE'",
+            "'refund_notifications', 'attempt_count', 'UPDATE'",
+            "'refund_notifications', 'last_failure', 'UPDATE'",
+            "'refund_notifications', 'confirmed_at', 'UPDATE'",
+            "'refund_notifications', 'DELETE'",
+            "'refund_notifications', 'TRUNCATE'",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, sql)
+        for identity in (
+            "'id', 'UPDATE'",
+            "'refund_id', 'UPDATE'",
+            "'payment_order_id', 'UPDATE'",
+            "'client_id', 'UPDATE'",
+            "'refund_order_no', 'UPDATE'",
+            "'result', 'UPDATE'",
+            "'created_at', 'UPDATE'",
+        ):
+            with self.subTest(identity=identity):
+                self.assertIn("NOT has_column_privilege", sql)
+                self.assertIn(identity, sql)
 
     def test_create_refund_database_records_management_ownership(self):
         self.launcher._run_psql = mock.Mock(
@@ -3138,7 +3305,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         self.assertEqual(self.launcher._run_psql.call_count, 1)
         self.assertFalse(self.launcher.refund["ordinary"]["attempted"])
 
-    def test_migration_scenario_script_never_contains_00005(self):
+    def test_migration_scenario_script_never_contains_00005_or_00006(self):
         events = (
             '{"event":"migration","command":"up","status":"started"}\n'
             '{"event":"migration","command":"up","status":"ok"}\n'
@@ -3155,6 +3322,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         self.assertIn("00001_create_payment_orders.sql", script)
         self.assertIn("00004_create_payment_notifications.sql", script)
         self.assertNotIn("00005_create_refunds.sql", script)
+        self.assertNotIn("00006_create_refund_notifications.sql", script)
         self.assertEqual(call.kwargs["entrypoint"], "/bin/sh")
         self.assertEqual(call.kwargs["network"], self.launcher.network_name)
         self.assertIn(
@@ -3163,7 +3331,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         )
         self.assertTrue(self.launcher.refund["migration"]["migrated"])
 
-    def test_refund_ordinary_migration_requires_version_five(self):
+    def test_refund_ordinary_migration_requires_version_six(self):
         events = (
             '{"event":"migration","command":"up","status":"started"}\n'
             '{"event":"migration","command":"up","status":"ok"}\n'
@@ -3171,7 +3339,7 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
         self.launcher._run_tool_container = mock.Mock(
             return_value=(0, events)
         )
-        self.launcher._goose_max_version = mock.Mock(return_value=4)
+        self.launcher._goose_max_version = mock.Mock(return_value=5)
         with self.assertRaises(MOD.LauncherError) as raised:
             self.launcher._migrate_refund_ordinary_database()
         self.assertEqual(raised.exception.kind, "migration-version")

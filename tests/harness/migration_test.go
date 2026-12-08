@@ -138,16 +138,16 @@ func TestMigrationVersions(t *testing.T) {
 	}
 	rows.Close()
 
-	if !slices.Equal(applied, []int64{1, 2, 3, 4, 5}) {
-		t.Fatalf("goose applied versions: expected 1,2,3,4,5")
+	if !slices.Equal(applied, []int64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("goose applied versions: expected 1,2,3,4,5,6")
 	}
 
 	var maxVersion int64
 	if err := conn.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version`).Scan(&maxVersion); err != nil {
 		t.Fatalf("goose latest version query failed (SQLSTATE %s)", sqlStateOf(err))
 	}
-	if maxVersion != 5 {
-		t.Fatalf("goose latest version: expected 5, got %d", maxVersion)
+	if maxVersion != 6 {
+		t.Fatalf("goose latest version: expected 6, got %d", maxVersion)
 	}
 
 	var timezone string

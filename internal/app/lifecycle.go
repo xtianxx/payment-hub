@@ -73,8 +73,15 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	if err != nil {
 		return fmt.Errorf("%w: %s is invalid", ErrRuntimeConfig, notificationDestinationsEnvName)
 	}
+	refundNotificationSettings, err := LoadRefundNotificationConfig(lookup, notificationSettings, appConfig.APIKey)
+	if err != nil {
+		return fmt.Errorf("%w: %s is invalid", ErrRuntimeConfig, refundNotificationDestinationsEnvName)
+	}
 	if notificationSettings.Enabled() && deps.newNotificationBusiness == nil {
 		return fmt.Errorf("%w: %s requires notification business wiring", ErrRuntimeConfig, notificationDestinationsEnvName)
+	}
+	if refundNotificationSettings.Enabled() && deps.newRefundNotificationBusiness == nil {
+		return fmt.Errorf("%w: %s requires refund notification business wiring", ErrRuntimeConfig, refundNotificationDestinationsEnvName)
 	}
 	authConfig := httpapi.AuthConfig{ClientID: appConfig.ClientID, APIKey: appConfig.APIKey}
 	databaseURL, ok := lookup(databaseURLEnvName)
@@ -248,18 +255,22 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	gate := newReadyGate()
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
-	// The delivery loop gets its own cancellation so stopping notification
+	// The delivery loops get their own cancellations so stopping notification
 	// work never cancels payments that are still draining through the ready
-	// gate. It is derived from the Run lifecycle context, not Background, so a
-	// caller cancellation between the last startup check and worker start is
-	// already visible to the worker. The separate cancel still lets the runtime
+	// gate, and so neither loop's shutdown wait can delay cancellation of the
+	// other. They are derived from the Run lifecycle context, not Background, so
+	// a caller cancellation between the last startup check and worker start is
+	// already visible to each worker. Separate cancels still let the runtime
 	// stop delivery before sealing the observer or closing the shared pool.
 	workerCtx, cancelWorker := context.WithCancel(ctx)
 	defer cancelWorker()
+	refundWorkerCtx, cancelRefundWorker := context.WithCancel(ctx)
+	defer cancelRefundWorker()
 
 	var submit httpapi.PaymentSubmitter
 	var query httpapi.PaymentQuerier
 	var notificationWorker notificationRunner
+	var refundNotificationWorker notificationRunner
 	if notificationSettings.Enabled() {
 		rawSubmit, rawQuery, rawWorker, factoryErr := deps.newNotificationBusiness(workCtx, db, testMode, notificationSettings)
 		if factoryErr != nil {
@@ -319,15 +330,29 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 			return ErrStartup
 		}
 	}
-	if deps.newRefundBusiness != nil {
-		service, err := deps.newRefundBusiness(workCtx, db, testMode)
-		if err != nil || !validBusinessPort(service) {
+	// Refund routes keep their existing factory while refund notifications are
+	// disabled. When they are enabled, the notification-aware refund factory
+	// builds the same service and the independent delivery loop from one
+	// test-mode-hooked store; payment notification wiring above is untouched.
+	var refundService refundBusinessPort
+	refundBusinessConfigured := refundNotificationSettings.Enabled() || deps.newRefundBusiness != nil
+	if refundNotificationSettings.Enabled() {
+		refundService, refundNotificationWorker, err = deps.newRefundNotificationBusiness(workCtx, db, testMode, refundNotificationSettings)
+	} else if deps.newRefundBusiness != nil {
+		refundService, err = deps.newRefundBusiness(workCtx, db, testMode)
+	}
+	if refundBusinessConfigured {
+		if err != nil || !validBusinessPort(refundService) {
+			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), ErrStartup)
+			return ErrStartup
+		}
+		if refundNotificationSettings.Enabled() && !validBusinessPort(refundNotificationWorker) {
 			logger.logStartupFailure(startup, LogStageEntry, startupCtx.Err(), ErrStartup)
 			return ErrStartup
 		}
 		gated := &gatedRefundService{
 			gate:       gate,
-			service:    service,
+			service:    refundService,
 			failureLog: newBoundedRefundFailureLogger(logger.logger),
 		}
 		if err := httpapi.RegisterRefundRoutes(router, authConfig, gated, gated); err != nil {
@@ -382,12 +407,14 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 	}
 	startupComplete = true
 
-	// Every fallible startup step has completed. Start the background delivery
-	// loop now; it must never be started earlier, and its completion is
-	// observed by the bounded shutdown path below. The helper re-checks the
-	// Run lifecycle context at this boundary because it can be canceled after
-	// the last startup check and before this point.
+	// Every fallible startup step has completed. Start both background delivery
+	// loops now; they must never be started earlier, and their completion is
+	// observed by the bounded shutdown path below. The helper re-checks each
+	// loop's lifecycle context at this boundary because it can be canceled after
+	// the last startup check and before this point. The two loops start next to
+	// each other but run and stop independently.
 	workerDone := startNotificationWorker(workerCtx, notificationWorker)
+	refundWorkerDone := startNotificationWorker(refundWorkerCtx, refundNotificationWorker)
 
 	serveDone := make(chan struct{})
 	var serveErr error
@@ -423,7 +450,7 @@ func runWith(ctx context.Context, lookup func(string) (string, bool), writer io.
 		}
 	}
 
-	shutdownErr := shutdownRuntime(runtimeServer, metricsServer, gate, testMode, db, listener, metricsListener, cancelWork, cancelWorker, serveDone, metricsServeDone, workerDone, limits)
+	shutdownErr := shutdownRuntime(runtimeServer, metricsServer, gate, testMode, db, listener, metricsListener, cancelWork, cancelWorker, cancelRefundWorker, serveDone, metricsServeDone, workerDone, refundWorkerDone, limits)
 
 	// Read Serve results only after their completion channels close, then
 	// record an underlying failure even when shutdown itself also failed, so
@@ -522,24 +549,29 @@ func validRuntimeHTTPAddr(address string) bool {
 	return err == nil
 }
 
-func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *readyGate, testMode *TestMode, db runtimeDatabase, listener net.Listener, metricsListener net.Listener, cancelWork context.CancelFunc, cancelWorker context.CancelFunc, serveDone <-chan struct{}, metricsServeDone <-chan struct{}, workerDone <-chan struct{}, limits runtimeLimits) error {
+func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *readyGate, testMode *TestMode, db runtimeDatabase, listener net.Listener, metricsListener net.Listener, cancelWork context.CancelFunc, cancelWorker context.CancelFunc, cancelRefundWorker context.CancelFunc, serveDone <-chan struct{}, metricsServeDone <-chan struct{}, workerDone <-chan struct{}, refundWorkerDone <-chan struct{}, limits runtimeLimits) error {
 	gate.close()
 	if cancelWorker != nil {
 		cancelWorker()
+	}
+	if cancelRefundWorker != nil {
+		cancelRefundWorker()
 	}
 	exitDeadline := time.Now().Add(limits.shutdown)
 	exitCtx, cancelExit := context.WithDeadline(context.Background(), exitDeadline)
 	defer cancelExit()
 
-	// The worker stop is attempted on every return path. The normal path also
-	// checks the result explicitly before sealing the observer or closing the
-	// pool; this deferred attempt keeps the bounded wait on early shutdown
-	// failures without ever closing resources underneath a running worker.
-	waitWorker := func() bool {
-		return workerDone == nil || waitServeDone(workerDone, exitCtx)
+	// Both worker stops are attempted on every return path under the same
+	// bounded exit deadline. Neither wait can delay cancellation of the other
+	// because both loops were canceled above. The normal path also checks the
+	// result explicitly before sealing the observer or closing the pool; this
+	// deferred attempt keeps the bounded wait on early shutdown failures without
+	// ever closing resources underneath a running loop.
+	waitWorkers := func() bool {
+		return waitNotificationWorkers(exitCtx, workerDone, refundWorkerDone)
 	}
 	defer func() {
-		_ = waitWorker()
+		_ = waitWorkers()
 	}()
 
 	shutdownCtx, cancelShutdown := context.WithDeadline(context.Background(), exitDeadline.Add(-limits.closeReserve))
@@ -591,10 +623,10 @@ func shutdownRuntime(server runtimeServer, metricsServer runtimeServer, gate *re
 	// cancel the shared work context before sealing the observer and closing the
 	// database; this must not happen before the normal gate drain.
 	cancelWork()
-	// The worker was canceled when shutdown began. Do not seal the observer or
-	// close the pool until the background loop has stopped, or it could still
-	// use the shared database after cleanup.
-	if !waitWorker() {
+	// The workers were canceled when shutdown began. Do not seal the observer or
+	// close the pool until both background loops have stopped, or one could
+	// still use the shared database after cleanup.
+	if !waitWorkers() {
 		return ErrShutdown
 	}
 	testModeFailed := false
@@ -627,6 +659,34 @@ func waitServeDone(serveDone <-chan struct{}, ctx context.Context) bool {
 			return false
 		}
 	}
+}
+
+// waitNotificationWorkers waits for both background delivery loops under one
+// shared bounded context. It observes each loop independently, so a blocked
+// payment loop cannot consume the deadline before the refund loop is observed
+// (and vice versa). A nil channel means that loop was not started.
+func waitNotificationWorkers(ctx context.Context, first, second <-chan struct{}) bool {
+	firstPending := first != nil
+	secondPending := second != nil
+	for firstPending || secondPending {
+		select {
+		case <-ctx.Done():
+			if firstPending && !serveDoneClosed(first) {
+				return false
+			}
+			if secondPending && !serveDoneClosed(second) {
+				return false
+			}
+			return true
+		case <-first:
+			firstPending = false
+			first = nil
+		case <-second:
+			secondPending = false
+			second = nil
+		}
+	}
+	return true
 }
 
 func closeRuntimeDatabaseStartup(db runtimeDatabase, startupCtx context.Context, limits runtimeLimits) bool {

@@ -857,14 +857,14 @@ func imageVerifyMigrations(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 	if err := rows.Err(); err != nil {
 		t.Fatalf("image acceptance: migration state read failed (%s)", us1SQLState(err))
 	}
-	for _, version := range []int64{1, 2, 3, 4, 5} {
+	for _, version := range []int64{1, 2, 3, 4, 5, 6} {
 		applied, ok := latest[version]
 		if !ok || !applied {
 			t.Fatal("image acceptance: required migration version is not applied")
 		}
 	}
 	for version := range latest {
-		if version < 1 || version > 5 {
+		if version < 1 || version > 6 {
 			t.Fatal("image acceptance: unexpected migration version is present")
 		}
 	}

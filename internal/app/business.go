@@ -200,12 +200,31 @@ type gatedRefundService struct {
 }
 
 func productionNewRefundBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode) (refundBusinessPort, error) {
+	service, _, err := productionRefundBusiness(ctx, db, testMode, refundNotificationConfig{})
+	return service, err
+}
+
+// productionNewRefundNotificationBusiness builds the same refund service and
+// additionally returns the independent refund delivery loop. The refund store
+// used for confirmation and the one used by the worker are the same
+// test-mode-hooked store with only its notification eligibility predicate
+// bound, so a refund is persisted for delivery exactly when confirmation
+// succeeds and the client is configured. The worker is returned, not started,
+// so runWith can start it only after every fallible startup step has completed.
+func productionNewRefundNotificationBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode, destinations refundNotificationConfig) (refundBusinessPort, notificationRunner, error) {
+	if !destinations.Enabled() {
+		return nil, nil, ErrStartup
+	}
+	return productionRefundBusiness(ctx, db, testMode, destinations)
+}
+
+func productionRefundBusiness(ctx context.Context, db runtimeDatabase, testMode *TestMode, destinations refundNotificationConfig) (refundBusinessPort, notificationRunner, error) {
 	if ctx == nil || ctx.Err() != nil {
-		return nil, ErrStartup
+		return nil, nil, ErrStartup
 	}
 	pool, err := businessPool(db)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	store := postgres.NewRefundStore(pool)
 	var channel refund.Mock = mock.NewRefundChannel(pool, nil)
@@ -221,11 +240,22 @@ func productionNewRefundBusiness(ctx context.Context, db runtimeDatabase, testMo
 				testMode.refundStage(testcontrol.PointRefundMockCommitted))
 		channel = &testModeRefundMock{base: base, control: testMode}
 	}
+	var worker notificationRunner
+	if destinations.Enabled() {
+		store = store.WithNotificationsEnabled(destinations.EnabledForClient)
+		if store == nil {
+			return nil, nil, ErrStartup
+		}
+		worker = notification.NewRefundWorker(store, destinations.Lookup)
+		if !validBusinessPort(worker) {
+			return nil, nil, ErrStartup
+		}
+	}
 	service := refund.NewService(store, channel, ctx)
 	if testMode.refundControlEnabled() {
 		service = service.WithVerificationProbe(testMode.observeRefundVerificationProbe)
 	}
-	return service, nil
+	return service, worker, nil
 }
 
 func (s *gatedRefundService) Submit(ctx context.Context, requestID payment.RequestID, input refund.SubmitInput) (refund.SubmitResult, error) {

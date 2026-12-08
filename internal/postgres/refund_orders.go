@@ -84,6 +84,10 @@ type RefundHooks struct {
 type RefundStore struct {
 	db    DB
 	hooks RefundHooks
+	// refundNotificationsEnabled is fixed when the refund store is assembled.
+	// It is read-only afterwards and is never consulted to backfill an already
+	// committed confirmation.
+	refundNotificationsEnabled func(string) bool
 }
 
 // NewRefundStore returns a refund repository on the given database. A nil

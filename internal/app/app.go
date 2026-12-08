@@ -90,6 +90,12 @@ type runtimeDeps struct {
 	// Refunds reuse the runtime pool and admission gate without changing the
 	// existing payment/notification factories or readyz-only test fakes.
 	newRefundBusiness func(context.Context, runtimeDatabase, *TestMode) (refundBusinessPort, error)
+	// newRefundNotificationBusiness builds the same refund service plus the
+	// independent refund delivery loop when refund destinations are enabled.
+	// It is used instead of newRefundBusiness only in that case, so existing
+	// dependency literals and the disabled runtime keep their signature and
+	// behavior. Payment notification wiring is never routed through here.
+	newRefundNotificationBusiness func(context.Context, runtimeDatabase, *TestMode, refundNotificationConfig) (refundBusinessPort, notificationRunner, error)
 	// businessRequired makes a missing or failing business factory a startup
 	// failure. Old test dependency literals leave it false to keep their
 	// explicit readyz-only scope.
@@ -145,10 +151,11 @@ func realRuntimeDeps() runtimeDeps {
 			}
 			return runtime, nil
 		},
-		newBusiness:             productionNewBusiness,
-		newNotificationBusiness: productionNewNotificationBusiness,
-		newRefundBusiness:       productionNewRefundBusiness,
-		businessRequired:        true,
+		newBusiness:                   productionNewBusiness,
+		newNotificationBusiness:       productionNewNotificationBusiness,
+		newRefundBusiness:             productionNewRefundBusiness,
+		newRefundNotificationBusiness: productionNewRefundNotificationBusiness,
+		businessRequired:              true,
 	}
 }
 
@@ -255,11 +262,12 @@ func (db *pgxpoolRuntimeDatabase) CheckMigrations(ctx context.Context) error {
 }
 
 // validateMigrationState requires exactly the known applied versions 1 through
-// 5 and rejects any unknown version. Version 0 is the goose bookkeeping row
-// and is filtered before this check. Both the notification and refund
-// migrations are required before the application starts.
+// 6 and rejects any unknown version. Version 0 is the goose bookkeeping row
+// and is filtered before this check. The payment notification, refund, and
+// refund notification migrations are all required before the application
+// starts.
 func validateMigrationState(latest map[int64]bool) error {
-	const latestKnownVersion int64 = 5
+	const latestKnownVersion int64 = 6
 	for version := int64(1); version <= latestKnownVersion; version++ {
 		applied, ok := latest[version]
 		if !ok || !applied {
