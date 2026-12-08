@@ -10,11 +10,17 @@ Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CN
 
 ## 本地跑通：支付 → 退款 → 查询
 
-需要 Go 1.27.4、Python 3、可运行 `linux/amd64` 镜像的 Docker 与 Compose、Bash、`jq`、`openssl`、`curl` 7.71 或更新版本，以及 GNU `timeout`。从仓库根目录构建并验收同一工作树的应用和迁移镜像：
+先用 `git clone` 获取仓库并进入其根目录，不要用不含 Git 元数据的源码压缩包。需要：
+
+- Git、Go 1.27.4、Python 3，以及用于 cgo 和竞态检测的 C 编译器（如 GCC 或 Clang）。
+- 可运行 `linux/amd64` 镜像的 Docker 和 Compose v2 插件。确认 `docker compose up --help` 列出了 `--wait` 和 `--wait-timeout`；只有旧版 `docker-compose` 命令不够。
+- Bash、`jq`、`openssl`、`curl` 7.71 或更新版本，以及 GNU `timeout`。
+
+从仓库根目录构建并验收同一工作树的应用和迁移镜像。下面显式在仓库外的 `/tmp` 创建缓存目录，不依赖 `TMPDIR`：
 
 ```bash
-root="$(mktemp -d "${TMPDIR:-/tmp}/payment-hub-demo.XXXXXX")"
-CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
+root="$(mktemp -d /tmp/payment-hub-demo.XXXXXX)" &&
+TMPDIR="$root" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
   --go "$(command -v go)" --cache-dir "$root/images" \
   --artifact-root "$root/images/artifacts" --prepare-inputs \
   && printf '镜像记录：%s\n' "$root/images/artifacts/build-record.json"
@@ -36,8 +42,8 @@ CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
 HTTP 返回相同 ID 不能单独证明底层只退款一次。下面的启动器使用隔离 PostgreSQL、两个 Hub 进程和受控故障点，并独立核对数据库中的持久结果：
 
 ```bash
-dbroot="$(mktemp -d "${TMPDIR:-/tmp}/payment-hub-refund.XXXXXX")"
-CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/check-db-foundation.py \
+dbroot="$(mktemp -d /tmp/payment-hub-refund.XXXXXX)" &&
+TMPDIR="$dbroot" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/check-db-foundation.py \
   --go "$(command -v go)" --cache-dir "$dbroot" \
   --download-modules --prepare-images --cleanup-owned-resources \
   --artifact-root "$dbroot/artifacts"
