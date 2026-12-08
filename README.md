@@ -1,0 +1,59 @@
+# Payment Hub
+
+Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CNY 支付和全额退款，不需要第三方支付账号、卡号或真实资金。项目重点是处理不确定结果：并发请求不会重复退款，Hub 中断后仍可以按原退款单号查证。
+
+| 想看什么 | 入口 |
+|---|---|
+| 从启动到第一笔退款 | [Mock 支付与全额退款演示](docs/mock-refund-demo-guide.md) |
+| 业务规则和 HTTP 接口 | [Mock 全额退款规格](specs/004-mock-full-refund/spec.md) · [退款 HTTP 契约](specs/004-mock-full-refund/contracts/http-api.md) |
+| 测试证据和本地开发 | [退款验证指南](specs/004-mock-full-refund/quickstart.md) · [开发指南](docs/development.md) |
+
+## 本地跑通：支付 → 退款 → 查询
+
+先用 `git clone` 获取仓库并进入其根目录，不要用不含 Git 元数据的源码压缩包。需要：
+
+- Git、Go 1.27.4、Python 3，以及用于 cgo 和竞态检测的 C 编译器（如 GCC 或 Clang）。
+- 可运行 `linux/amd64` 镜像的 Docker 和 Compose v2 插件。确认 `docker compose up --help` 列出了 `--wait` 和 `--wait-timeout`；只有旧版 `docker-compose` 命令不够。
+- Bash、`jq`、`openssl`、`curl` 7.71 或更新版本，以及 GNU `timeout`。
+
+从仓库根目录构建并验收同一工作树的应用和迁移镜像。下面显式在仓库外的 `/tmp` 创建缓存目录，不依赖 `TMPDIR`：
+
+```bash
+root="$(mktemp -d /tmp/payment-hub-demo.XXXXXX)" &&
+TMPDIR="$root" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
+  --go "$(command -v go)" --cache-dir "$root/images" \
+  --artifact-root "$root/images/artifacts" --prepare-inputs \
+  && printf '镜像记录：%s\n' "$root/images/artifacts/build-record.json"
+```
+
+首次准备可能下载构建依赖，但不访问支付渠道。确认镜像验收报告通过后，把上面的记录路径填入[演示手册第 1 节](docs/mock-refund-demo-guide.md#1-准备一对本地镜像)的 `record`，再在同一个 Bash 终端执行[第 2 节](docs/mock-refund-demo-guide.md#2-启动迁移并走完-http-闭环)的命令。演示会启动独立 PostgreSQL、应用迁移 `1–5`、等待 `/readyz`，最后只清理本次 Compose 项目。
+
+若镜像入口在准备 Go 模块时失败，而本机已有固定基础镜像，可复用下一节成功准备的 `$dbroot`：把镜像命令的 `--cache-dir` 改为 `"$dbroot"`、省略 `--prepare-inputs`，并为这次重跑使用新的空产物目录。这样仍会执行镜像验收，不会把准备失败当作通过。
+
+| 操作 | 预期看到 |
+|---|---|
+| `POST /api/v1/payments` | `201`，`payment.result=SUCCEEDED`，模拟收款 `100` 分 CNY |
+| `POST /api/v1/refunds` | `201`，`refund.result=SUCCEEDED`，全额退回原支付金额 |
+| `GET /api/v1/refunds/by-order-no/demo-refund` | `200`，同一退款 ID、同一结果 |
+| 原参重提；再对同一支付改用新退款单号 | 原参返回 `200` 和同一 ID；换号返回 `409 REFUND_BLOCKED` |
+
+## 验证并发防重和中断后查回
+
+HTTP 返回相同 ID 不能单独证明底层只退款一次。下面的启动器使用隔离 PostgreSQL、两个 Hub 进程和受控故障点，并独立核对数据库中的持久结果：
+
+```bash
+dbroot="$(mktemp -d /tmp/payment-hub-refund.XXXXXX)" &&
+TMPDIR="$dbroot" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/check-db-foundation.py \
+  --go "$(command -v go)" --cache-dir "$dbroot" \
+  --download-modules --prepare-images --cleanup-owned-resources \
+  --artifact-root "$dbroot/artifacts"
+```
+
+查看 `$dbroot/artifacts/<run_id>/db-foundation.json` 的 `tests.required_test_results`，确认以下用例实际运行并通过：
+
+| 用例 | 应验证的行为 |
+|---|---|
+| `TestRefundConcurrency` | 两个 Hub 同时对同一支付退款，即使用了不同退款单号，也只有一次登记、一次 Mock 发起和一份持久退款效果。 |
+| `TestRefundRecovery` | Mock 已完成退款、Hub 在确认前中断时，另一 Hub 按原单号确认 `SUCCEEDED`，不再次发起；如果只完成登记、没有 Mock 退款证据，则仍为 `UNKNOWN`。 |
+
+如果浅克隆缺少固定迁移基线，按[退款验证指南](specs/004-mock-full-refund/quickstart.md#准备和运行)准备，不跳过用例。本地演示不代表真实支付渠道或生产部署验收。
