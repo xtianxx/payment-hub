@@ -20,15 +20,18 @@ Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CN
 
 ```bash
 root="$(mktemp -d /tmp/payment-hub-demo.XXXXXX)" &&
+suffix="$(openssl rand -hex 8)" &&
 TMPDIR="$root" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
   --go "$(command -v go)" --cache-dir "$root/images" \
-  --artifact-root "$root/images/artifacts" --prepare-inputs \
+  --artifact-root "$root/images/artifacts" --tag-suffix "demo-$suffix" --prepare-inputs \
   && printf '镜像记录：%s\n' "$root/images/artifacts/build-record.json"
 ```
 
 首次准备可能下载构建依赖，但不访问支付渠道。确认镜像验收报告通过后，把上面的记录路径填入[演示手册第 1 节](docs/mock-refund-demo-guide.md#1-准备一对本地镜像)的 `record`，再在同一个 Bash 终端执行[第 2 节](docs/mock-refund-demo-guide.md#2-启动迁移并走完-http-闭环)的命令。演示会启动独立 PostgreSQL、应用迁移 `1–6`、等待 `/readyz`，最后只清理本次 Compose 项目。退款通知默认关闭，可按[手册第 5 节](docs/mock-refund-demo-guide.md#5-单独启用与核对退款成功通知)单独启用。
 
-若镜像入口在准备 Go 模块时失败，而本机已有固定基础镜像，可复用下一节成功准备的 `$dbroot`：把镜像命令的 `--cache-dir` 改为 `"$dbroot"`、省略 `--prepare-inputs`，并为这次重跑使用新的空产物目录。这样仍会执行镜像验收，不会把准备失败当作通过。
+重跑时从 `mktemp` 那行重新执行，让本轮使用新的产物目录和镜像标签。`--tag-suffix` 只改变本地标签，不改变构建与验收；即使指定后缀，只要选中的标签已存在，工具仍会报 `tag-exists`，不会覆盖或复用既有镜像。不传后缀时继续使用原来的源码摘要标签。
+
+若镜像入口在准备 Go 模块时失败，而本机已有固定基础镜像，可复用下一节成功准备的 `$dbroot`：把镜像命令的 `--cache-dir` 改为 `"$dbroot"`、省略 `--prepare-inputs`，并为这次重跑使用新的空产物目录与新后缀。这样仍会执行镜像验收，不会把准备失败当作通过。
 
 | 操作 | 预期看到 |
 |---|---|
@@ -56,4 +59,19 @@ TMPDIR="$dbroot" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/check-db-foundati
 | `TestRefundConcurrency` | 两个 Hub 同时对同一支付退款，即使用了不同退款单号，也只有一次登记、一次 Mock 发起和一份持久退款效果。 |
 | `TestRefundRecovery` | Mock 已完成退款、Hub 在确认前中断时，另一 Hub 按原单号确认 `SUCCEEDED`，不再次发起；如果只完成登记、没有 Mock 退款证据，则仍为 `UNKNOWN`。 |
 
-如果浅克隆缺少固定迁移基线，按[退款验证指南](specs/004-mock-full-refund/quickstart.md#准备和运行)准备，不跳过用例。本地演示不代表真实支付渠道或生产部署验收。
+如果浅克隆缺少固定迁移基线，按[退款验证指南](specs/004-mock-full-refund/quickstart.md#准备和运行)准备，不跳过用例。
+
+### 验收退款成功通知
+
+上面的 Compose 演示不发送通知。要单独启用并核对配置，见[演示手册第 5 节](docs/mock-refund-demo-guide.md#5-单独启用与核对退款成功通知)。通知行为由同一次数据库门禁使用真实 HTTP 和隔离数据库验证；在同一份报告的 `tests.required_test_results` 中确认以下用例为 `pass`：
+
+| 用例 | 应验证的行为 |
+|---|---|
+| `TestRefundNotificationResult` | 仅满足条件的退款首次确认成功时发通知，且通知与退款查询结果一致。 |
+| `TestRefundNotificationReceiverIntegration` | 接收端校验签名和订单关联；同通知 ID、同正文重投不重复处理，同 ID 不同正文拒收。 |
+| `TestRefundNotificationRecovery` | 首次投递前 Hub 中断，恢复后沿用原通知 ID；双 Hub 并发确认不产生重复待发记录。 |
+| `TestRefundNotificationDeliveryRecovery` | 投递或回执中断后沿用同一 ID 和正文重试，耗尽后不发第四次。 |
+
+更完整的故障场景见[退款通知验收指南](specs/005-mock-refund-notification/quickstart.md)。
+
+本地演示不代表真实支付渠道或生产部署验收。

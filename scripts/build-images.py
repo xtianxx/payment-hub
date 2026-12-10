@@ -10,6 +10,10 @@ claimed.
 The build uses fixed Dockerfiles and fixed build flags.  Validation delegates to
 ``scripts/check-images.py`` on the original built artifacts.  Only whitelist
 summaries are written for CI upload.
+
+The optional ``--tag-suffix`` appends the same validated suffix to both
+source-digest tags, so a rerun can build a fresh pair without reusing or removing
+existing default tags.  Omitting it keeps the original tag shape unchanged.
 """
 
 from __future__ import annotations
@@ -67,6 +71,27 @@ BUILD_EXECUTION_SCHEMA = "payment-hub.image-build-execution.v1"
 BUILD_SUMMARY_SCHEMA = "payment-hub.image-build-summary.v1"
 IMAGES_SUMMARY_SCHEMA = "payment-hub.images-safe-summary.v1"
 MAX_JSON_BYTES = 8 * 1024 * 1024
+TAG_SUFFIX_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+TAG_SUFFIX_HELP = (
+    "append '-SUFFIX' to both source-digest image tags so a rerun can build "
+    "a new pair when the default tags already exist; SUFFIX must be 1-32 "
+    "ASCII lowercase letters/digits/hyphens and start with a letter or digit "
+    "(for example demo-0123456789abcdef); default keeps the original "
+    "src-<digest12> tags"
+)
+
+
+def _valid_tag_suffix(value: object) -> bool:
+    return isinstance(value, str) and TAG_SUFFIX_RE.fullmatch(value) is not None
+
+
+def _tag_suffix_argument(value: str) -> str:
+    if not _valid_tag_suffix(value):
+        raise argparse.ArgumentTypeError(
+            "must be 1-32 ASCII lowercase letters/digits/hyphens and start "
+            "with a letter or digit"
+        )
+    return value
 
 
 class ProcResult(NamedTuple):
@@ -157,6 +182,7 @@ class ImageBuilder:
         self.cache_dir = Path(args.cache_dir).expanduser()
         self.artifact_root = Path(args.artifact_root).expanduser()
         self.prepare_inputs = bool(getattr(args, "prepare_inputs", False))
+        self.tag_suffix = getattr(args, "tag_suffix", None)
         self.build_record_path = self.artifact_root / "build-record.json"
         self.source_manifest_path = self.artifact_root / "source-manifest.json"
         self.execution_path = self.artifact_root / "build-execution.json"
@@ -196,6 +222,8 @@ class ImageBuilder:
     # ------------------------------------------------------------------
 
     def _prepare(self) -> None:
+        if self.tag_suffix is not None and not _valid_tag_suffix(self.tag_suffix):
+            raise LauncherError("cli", "tag-suffix")
         go = Path(self.go)
         if not go.is_absolute() or not go.is_file() or not os.access(go, os.X_OK):
             raise LauncherError("cli", "go")
@@ -471,7 +499,11 @@ class ImageBuilder:
         if self.source_digest is None:
             raise LauncherError("source", "manifest")
         prefix = self.source_digest[:12]
-        return APP_REPO + ":src-" + prefix, MIGRATE_REPO + ":src-" + prefix
+        suffix = "" if self.tag_suffix is None else "-" + self.tag_suffix
+        return (
+            APP_REPO + ":src-" + prefix + suffix,
+            MIGRATE_REPO + ":src-" + prefix + suffix,
+        )
 
     def _tag_exists(self, tag: str) -> bool:
         result = self._run_docker(
@@ -1007,6 +1039,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "check-setup.py module preparation; default does not pull bases or "
             "prepare host modules. Dockerfile builds may fetch pinned modules."
         ),
+    )
+    parser.add_argument(
+        "--tag-suffix",
+        type=_tag_suffix_argument,
+        metavar="SUFFIX",
+        help=TAG_SUFFIX_HELP,
     )
     return parser.parse_args(argv)
 

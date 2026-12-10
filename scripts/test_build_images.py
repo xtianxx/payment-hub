@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -37,6 +38,9 @@ APP_ID = "sha256:" + "b" * 64
 MIGRATE_ID = "sha256:" + "c" * 64
 APP_REF = build_images.APP_REPO + ":src-" + SOURCE_DIGEST[:12]
 MIGRATE_REF = build_images.MIGRATE_REPO + ":src-" + SOURCE_DIGEST[:12]
+TAG_SUFFIX = "demo-0123456789abcdef"
+SUFFIXED_APP_REF = APP_REF + "-" + TAG_SUFFIX
+SUFFIXED_MIGRATE_REF = MIGRATE_REF + "-" + TAG_SUFFIX
 GO_BUILDER = build_images.GO_BUILDER_IMAGE
 DEBIAN = build_images.DEBIAN_IMAGE
 PG = build_images.POSTGRES_IMAGE
@@ -250,9 +254,11 @@ class BuilderTestCase(unittest.TestCase):
                 False,
                 0.01,
             )
-        if ref in (APP_REF, MIGRATE_REF):
+        app_prefix = build_images.APP_REPO + ":"
+        migrate_prefix = build_images.MIGRATE_REPO + ":"
+        if ref.startswith(app_prefix) or ref.startswith(migrate_prefix):
             if ref in self.state["tag_exists"] or self.state.get("built_" + ref):
-                image_id = APP_ID if ref == APP_REF else MIGRATE_ID
+                image_id = APP_ID if ref.startswith(app_prefix) else MIGRATE_ID
                 value = image_json(ref, image_id)
                 value["Config"]["Labels"] = {check_images.SOURCE_LABEL: self.source_digest}
                 return check_images.ProcResult(0, json.dumps(value) + "\n", "", False, 0.01)
@@ -302,6 +308,31 @@ class BuilderTestCase(unittest.TestCase):
 
     def execution(self, builder):
         return json.loads(builder.execution_path.read_text(encoding="utf-8"))
+
+    def build_tags(self):
+        return [
+            call["argv"][call["argv"].index("-t") + 1]
+            for call in self.runner.calls
+            if call["argv"][1:2] == ["build"]
+        ]
+
+    def inspected_refs(self):
+        return [
+            call["argv"][-1]
+            for call in self.runner.calls
+            if call["argv"][1:3] == ["image", "inspect"]
+        ]
+
+    def assert_no_image_mutation(self):
+        for call in self.runner.calls:
+            argv = call["argv"]
+            if (
+                argv[1:2] == ["rmi"]
+                or argv[1:2] == ["tag"]
+                or argv[1:3] == ["image", "rm"]
+                or argv[1:3] == ["image", "tag"]
+            ):
+                self.fail("unexpected image mutation: " + " ".join(argv))
 
 
 class BuilderContractTests(BuilderTestCase):
@@ -441,6 +472,117 @@ class BuilderContractTests(BuilderTestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse(any(call["argv"][1] == "build" for call in self.runner.calls))
         self.assertEqual(self.execution(builder)["failure"]["kind"], "tag-exists")
+
+    def test_default_tags_keep_original_source_digest_shape(self):
+        builder = self.make_builder()
+        self.assertIsNone(builder.tag_suffix)
+        builder.source_digest = SOURCE_DIGEST
+        self.assertEqual(builder._tags(), (APP_REF, MIGRATE_REF))
+
+    def test_tag_suffix_appends_same_suffix_to_both_source_digest_tags(self):
+        builder = self.make_builder(["--tag-suffix", TAG_SUFFIX])
+        builder.source_digest = SOURCE_DIGEST
+        self.assertEqual(
+            builder._tags(), (SUFFIXED_APP_REF, SUFFIXED_MIGRATE_REF)
+        )
+        self.assertIn(":src-" + SOURCE_DIGEST[:12] + "-", SUFFIXED_APP_REF)
+        self.assertIn(":src-" + SOURCE_DIGEST[:12] + "-", SUFFIXED_MIGRATE_REF)
+
+    def test_tag_suffix_accepts_contract_boundaries(self):
+        valid = (
+            "a",
+            "0",
+            "a-b-c",
+            "demo-",
+            "demo-" + "0123456789abcdef",
+            "a" * 32,
+        )
+        for value in valid:
+            with self.subTest(value=value):
+                args = build_images.parse_args(
+                    self.argv() + ["--tag-suffix", value]
+                )
+                self.assertEqual(args.tag_suffix, value)
+
+    def test_tag_suffix_rejects_invalid_values(self):
+        invalid = (
+            "",
+            "-demo",
+            "Demo",
+            "demo_x",
+            "demo.x",
+            "demo/x",
+            "demo x",
+            "demo+1",
+            "\u00e9",
+            "a" * 33,
+        )
+        for value in invalid:
+            with self.subTest(value=value):
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        build_images.parse_args(
+                            self.argv() + ["--tag-suffix", value]
+                        )
+                self.assertNotEqual(raised.exception.code, 0)
+
+    def test_invalid_tag_suffix_bypassing_parser_fails_before_docker(self):
+        builder = self.make_builder()
+        builder.tag_suffix = "-bad"
+        with mock.patch.object(
+            build_images.check_images,
+            "_compute_source_manifest",
+            side_effect=self.manifest_side_effect,
+        ):
+            code = builder.run()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(self.artifact.exists())
+
+    def test_tag_suffix_builds_new_pair_when_default_tags_exist(self):
+        self.state["tag_exists"].update({APP_REF, MIGRATE_REF})
+        code, builder = self.run_builder(["--tag-suffix", TAG_SUFFIX])
+        self.assertEqual(code, 0)
+        record = self.report(builder)
+        self.assertEqual(record["app_image"], SUFFIXED_APP_REF)
+        self.assertEqual(record["migrate_image"], SUFFIXED_MIGRATE_REF)
+        self.assertEqual(
+            self.build_tags(), [SUFFIXED_APP_REF, SUFFIXED_MIGRATE_REF]
+        )
+        self.assertEqual(len(self.validation_calls), 1)
+        self.assertEqual(
+            self.validation_calls[0]["env"]["PAYMENT_HUB_APP_IMAGE"],
+            SUFFIXED_APP_REF,
+        )
+        self.assertEqual(
+            self.validation_calls[0]["env"]["PAYMENT_HUB_MIGRATE_IMAGE"],
+            SUFFIXED_MIGRATE_REF,
+        )
+        self.assertNotIn(APP_REF, self.inspected_refs())
+        self.assertNotIn(MIGRATE_REF, self.inspected_refs())
+        self.assertFalse(self.state.get("built_" + APP_REF))
+        self.assertFalse(self.state.get("built_" + MIGRATE_REF))
+        self.assert_no_image_mutation()
+
+    def _assert_selected_tag_collision_rejected(self, existing_ref):
+        self.state["tag_exists"].add(existing_ref)
+        code, builder = self.run_builder(["--tag-suffix", TAG_SUFFIX])
+        self.assertNotEqual(code, 0)
+        execution = self.execution(builder)
+        self.assertEqual(
+            execution["failure"], {"stage": "build", "kind": "tag-exists"}
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.validation_calls, [])
+        self.assertIn(existing_ref, self.inspected_refs())
+        self.assertFalse(builder.upload_dir.exists())
+        self.assert_no_image_mutation()
+
+    def test_selected_app_tag_collision_fails_without_build_or_mutation(self):
+        self._assert_selected_tag_collision_rejected(SUFFIXED_APP_REF)
+
+    def test_selected_migrate_tag_collision_fails_without_build_or_mutation(self):
+        self._assert_selected_tag_collision_rejected(SUFFIXED_MIGRATE_REF)
 
     def test_validation_failure_keeps_build_record_and_writes_no_upload(self):
         self.state["validation_fail"] = True
