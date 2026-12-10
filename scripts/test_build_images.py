@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -131,6 +132,8 @@ class BuilderTestCase(unittest.TestCase):
             "prepare_fail": False,
             "validation_fail": False,
             "validation_bad_id": False,
+            "probe_failure": None,
+            "probe_lock_during_validation": False,
             "stdout_canary": "SECRET_RAW_BUILD_OUTPUT",
         }
         self.source_digest = SOURCE_DIGEST
@@ -145,6 +148,14 @@ class BuilderTestCase(unittest.TestCase):
             "SECRET_CANARY": "SECRET_ENV_CANARY",
         }
         (self.base / "tmp").mkdir()
+        self.image_lock_root = build_images._image_lock_root
+        self.lock_root = self.base / "image-locks"
+        self.lock_root_patch = mock.patch.object(
+            build_images, "_image_lock_root", return_value=self.lock_root
+        )
+        self.lock_root_patch.start()
+        self.addCleanup(self.lock_root_patch.stop)
+        self.lock_probe_during_validation = None
 
     def argv(self):
         return [
@@ -227,9 +238,39 @@ class BuilderTestCase(unittest.TestCase):
             tag = argv[argv.index("-t") + 1]
             self.state["built_" + tag] = True
             return self.build_command(argv)
+        if argv[1:3] == ["image", "ls"]:
+            return self.tag_list_command(argv)
         if argv[1:3] == ["image", "inspect"]:
             return self.inspect_command(argv)
         raise AssertionError("unexpected docker command: " + " ".join(argv))
+
+    def tag_list_command(self, argv):
+        if (
+            len(argv) != 7
+            or argv[1:3] != ["image", "ls"]
+            or argv[3] != "--filter"
+            or not argv[4].startswith("reference=")
+            or argv[5] != "--format"
+            or argv[6] != "{{.Repository}}:{{.Tag}}"
+        ):
+            raise AssertionError("unexpected tag probe: " + " ".join(argv))
+        ref = argv[4][len("reference="):]
+        failure = self.state["probe_failure"]
+        if failure == "timeout":
+            return check_images.ProcResult(124, "", "", True, 0.01)
+        if failure == "nonzero":
+            return check_images.ProcResult(
+                1, "", "SECRET_PROBE_STDERR", False, 0.01
+            )
+        if failure == "cleanup":
+            return check_images.ProcResult(0, ref + "\n", "", False, 0.01, True)
+        if failure == "unexpected":
+            return check_images.ProcResult(
+                0, ref + "\nother:tag\n", "", False, 0.01
+            )
+        if ref in self.state["tag_exists"] or self.state.get("built_" + ref):
+            return check_images.ProcResult(0, ref + "\n", "", False, 0.01)
+        return check_images.ProcResult(0, "", "", False, 0.01)
 
     def build_command(self, argv):
         joined = " ".join(argv)
@@ -272,6 +313,16 @@ class BuilderTestCase(unittest.TestCase):
 
     def validation_runner(self, argv, cwd, env):
         self.validation_calls.append({"argv": list(argv), "cwd": str(cwd), "env": dict(env)})
+        if self.state["probe_lock_during_validation"]:
+            probe = self.make_builder()
+            probe.source_digest = self.source_digest
+            try:
+                probe._acquire_tag_lock(APP_REF, MIGRATE_REF)
+            except build_images.LauncherError as exc:
+                self.lock_probe_during_validation = (exc.stage, exc.kind)
+            else:
+                self.lock_probe_during_validation = "acquired"
+                probe._release_tag_lock()
         if self.state["validation_fail"]:
             return check_images.ProcResult(1, "", "", False, 0.01)
         root = Path(argv[argv.index("--artifact-root") + 1])
@@ -322,6 +373,24 @@ class BuilderTestCase(unittest.TestCase):
             for call in self.runner.calls
             if call["argv"][1:3] == ["image", "inspect"]
         ]
+
+    def probed_refs(self):
+        return [
+            call["argv"][call["argv"].index("--filter") + 1][
+                len("reference="):
+            ]
+            for call in self.runner.calls
+            if call["argv"][1:3] == ["image", "ls"]
+        ]
+
+    @staticmethod
+    def tag_lock_name(app_ref=APP_REF, migrate_ref=MIGRATE_REF):
+        return (
+            hashlib.sha256(
+                (app_ref + "\0" + migrate_ref).encode("utf-8")
+            ).hexdigest()
+            + ".lock"
+        )
 
     def assert_no_image_mutation(self):
         for call in self.runner.calls:
@@ -470,7 +539,8 @@ class BuilderContractTests(BuilderTestCase):
         self.state["tag_exists"].add(APP_REF)
         code, builder = self.run_builder()
         self.assertNotEqual(code, 0)
-        self.assertFalse(any(call["argv"][1] == "build" for call in self.runner.calls))
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [APP_REF])
         self.assertEqual(self.execution(builder)["failure"]["kind"], "tag-exists")
 
     def test_default_tags_keep_original_source_digest_shape(self):
@@ -560,6 +630,8 @@ class BuilderContractTests(BuilderTestCase):
         )
         self.assertNotIn(APP_REF, self.inspected_refs())
         self.assertNotIn(MIGRATE_REF, self.inspected_refs())
+        self.assertNotIn(APP_REF, self.probed_refs())
+        self.assertNotIn(MIGRATE_REF, self.probed_refs())
         self.assertFalse(self.state.get("built_" + APP_REF))
         self.assertFalse(self.state.get("built_" + MIGRATE_REF))
         self.assert_no_image_mutation()
@@ -574,7 +646,7 @@ class BuilderContractTests(BuilderTestCase):
         )
         self.assertEqual(self.build_tags(), [])
         self.assertEqual(self.validation_calls, [])
-        self.assertIn(existing_ref, self.inspected_refs())
+        self.assertIn(existing_ref, self.probed_refs())
         self.assertFalse(builder.upload_dir.exists())
         self.assert_no_image_mutation()
 
@@ -583,6 +655,181 @@ class BuilderContractTests(BuilderTestCase):
 
     def test_selected_migrate_tag_collision_fails_without_build_or_mutation(self):
         self._assert_selected_tag_collision_rejected(SUFFIXED_MIGRATE_REF)
+
+    def test_tag_probe_failure_fails_closed_without_build(self):
+        expected_kind = {
+            "timeout": "tag-probe",
+            "nonzero": "tag-probe",
+            "cleanup": "cleanup",
+            "unexpected": "tag-probe",
+        }
+        for mode, kind in expected_kind.items():
+            with self.subTest(mode=mode):
+                self.state["probe_failure"] = mode
+                self.artifact = self.base / "artifacts" / ("probe-" + mode)
+                self.runner.calls.clear()
+                self.validation_calls.clear()
+                code, builder = self.run_builder()
+                self.assertNotEqual(code, 0)
+                execution = self.execution(builder)
+                self.assertEqual(
+                    execution["failure"],
+                    {"stage": "build", "kind": kind},
+                )
+                self.assertEqual(self.build_tags(), [])
+                self.assertEqual(self.validation_calls, [])
+                self.assertEqual(self.probed_refs(), [APP_REF])
+                self.assertFalse(builder.upload_dir.exists())
+                self.assertNotIn("SECRET_PROBE_STDERR", json.dumps(execution))
+                probe = self.make_builder()
+                probe.source_digest = SOURCE_DIGEST
+                probe._acquire_tag_lock(APP_REF, MIGRATE_REF)
+                probe._release_tag_lock()
+
+    def test_default_lock_root_is_fixed_under_tmp_for_effective_uid(self):
+        with mock.patch.object(build_images.os, "geteuid", return_value=4242):
+            self.assertEqual(
+                self.image_lock_root(),
+                Path("/tmp") / "payment-hub-image-locks-4242",
+            )
+
+    def test_same_tag_pair_lock_is_shared_across_tmpdirs(self):
+        holder = self.make_builder()
+        holder.source_digest = SOURCE_DIGEST
+        holder.env["TMPDIR"] = str(self.base / "tmp-a")
+        holder._acquire_tag_lock(APP_REF, MIGRATE_REF)
+        self.addCleanup(holder._release_tag_lock)
+        lock_path = self.lock_root / self.tag_lock_name()
+        self.assertTrue(lock_path.is_file())
+        self.assertFalse(lock_path.is_symlink())
+        self.assertEqual(stat.S_IMODE(self.lock_root.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+        self.assertEqual(lock_path.stat().st_uid, os.geteuid())
+        self.assertFalse((Path(holder.env["TMPDIR"]) / lock_path.name).exists())
+
+        self.env["TMPDIR"] = str(self.base / "tmp-b")
+        code, contender = self.run_builder()
+        self.assertNotEqual(code, 0)
+        execution = self.execution(contender)
+        self.assertEqual(
+            execution["failure"], {"stage": "build", "kind": "tag-busy"}
+        )
+        self.assertNotIn(str(self.lock_root), json.dumps(execution))
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
+
+        holder._release_tag_lock()
+        self.assertTrue(lock_path.is_file())
+        self.state["tag_exists"].add(APP_REF)
+        self.artifact = self.base / "artifacts" / "after-release"
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-exists"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [APP_REF])
+
+    def test_suffix_tag_pair_lock_blocks_competing_suffix_run(self):
+        holder = self.make_builder(["--tag-suffix", TAG_SUFFIX])
+        holder.source_digest = SOURCE_DIGEST
+        holder._acquire_tag_lock(SUFFIXED_APP_REF, SUFFIXED_MIGRATE_REF)
+        self.addCleanup(holder._release_tag_lock)
+        lock_path = self.lock_root / self.tag_lock_name(
+            SUFFIXED_APP_REF, SUFFIXED_MIGRATE_REF
+        )
+        self.assertTrue(lock_path.is_file())
+        self.assertFalse((self.lock_root / self.tag_lock_name()).exists())
+
+        code, contender = self.run_builder(["--tag-suffix", TAG_SUFFIX])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(contender)["failure"],
+            {"stage": "build", "kind": "tag-busy"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
+
+    def test_lock_held_through_validation_and_released_for_next_probe(self):
+        self.state["probe_lock_during_validation"] = True
+        code, builder = self.run_builder()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.lock_probe_during_validation, ("build", "tag-busy")
+        )
+        self.assertEqual(self.build_tags(), [APP_REF, MIGRATE_REF])
+        self.assertEqual(self.probed_refs(), [APP_REF, MIGRATE_REF])
+        first_probes = len(self.probed_refs())
+
+        self.artifact = self.base / "artifacts" / "after-success"
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-exists"},
+        )
+        self.assertEqual(self.build_tags(), [APP_REF, MIGRATE_REF])
+        self.assertEqual(self.probed_refs()[first_probes:], [APP_REF])
+
+    def test_symlink_lock_root_fails_closed_without_build(self):
+        real = self.base / "real-locks"
+        real.mkdir(mode=0o700)
+        self.lock_root.symlink_to(real, target_is_directory=True)
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-lock"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
+        self.assertFalse(any(real.iterdir()))
+
+    def test_unsafe_lock_root_mode_fails_closed_without_build(self):
+        self.lock_root.mkdir(mode=0o700)
+        self.lock_root.chmod(0o755)
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-lock"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
+
+    def test_symlink_lock_file_fails_closed_without_build(self):
+        self.lock_root.mkdir(mode=0o700)
+        target = self.base / "lock-target"
+        target.write_text("do not touch\n", encoding="utf-8")
+        lock_path = self.lock_root / self.tag_lock_name()
+        lock_path.symlink_to(target)
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-lock"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
+        self.assertTrue(lock_path.is_symlink())
+        self.assertEqual(
+            target.read_text(encoding="utf-8"), "do not touch\n"
+        )
+
+    def test_unsafe_lock_file_mode_fails_closed_without_build(self):
+        self.lock_root.mkdir(mode=0o700)
+        lock_path = self.lock_root / self.tag_lock_name()
+        lock_path.write_text("lock\n", encoding="utf-8")
+        lock_path.chmod(0o644)
+        code, builder = self.run_builder()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            self.execution(builder)["failure"],
+            {"stage": "build", "kind": "tag-lock"},
+        )
+        self.assertEqual(self.build_tags(), [])
+        self.assertEqual(self.probed_refs(), [])
 
     def test_validation_failure_keeps_build_record_and_writes_no_upload(self):
         self.state["validation_fail"] = True

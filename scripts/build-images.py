@@ -19,6 +19,8 @@ existing default tags.  Omitting it keeps the original tag shape unchanged.
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -26,6 +28,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,6 +75,8 @@ BUILD_SUMMARY_SCHEMA = "payment-hub.image-build-summary.v1"
 IMAGES_SUMMARY_SCHEMA = "payment-hub.images-safe-summary.v1"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 TAG_SUFFIX_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+LOCK_ROOT_PARENT = Path("/tmp")
+LOCK_ROOT_NAME = "payment-hub-image-locks-{euid}"
 TAG_SUFFIX_HELP = (
     "append '-SUFFIX' to both source-digest image tags so a rerun can build "
     "a new pair when the default tags already exist; SUFFIX must be 1-32 "
@@ -79,6 +84,10 @@ TAG_SUFFIX_HELP = (
     "(for example demo-0123456789abcdef); default keeps the original "
     "src-<digest12> tags"
 )
+
+
+def _image_lock_root() -> Path:
+    return LOCK_ROOT_PARENT / LOCK_ROOT_NAME.format(euid=os.geteuid())
 
 
 def _valid_tag_suffix(value: object) -> bool:
@@ -214,6 +223,7 @@ class ImageBuilder:
         self._record_written = False
         self._upload_written = False
         self._pending_upload_dir: Path | None = None
+        self._lock_fd: int | None = None
         self._source_written = False
         self._execution_written = False
 
@@ -492,6 +502,95 @@ class ImageBuilder:
         self._verify_source_stable()
 
     # ------------------------------------------------------------------
+    # Tag lock
+    # ------------------------------------------------------------------
+
+    def _open_lock_directory(self) -> int:
+        root = _image_lock_root()
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise LauncherError("build", "tag-lock") from exc
+        try:
+            descriptor = os.open(
+                root,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+        except OSError as exc:
+            raise LauncherError("build", "tag-lock") from exc
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise LauncherError("build", "tag-lock")
+        except LauncherError:
+            os.close(descriptor)
+            raise
+        except OSError as exc:
+            os.close(descriptor)
+            raise LauncherError("build", "tag-lock") from exc
+        return descriptor
+
+    def _acquire_tag_lock(self, app_tag: str, migrate_tag: str) -> None:
+        if self._lock_fd is not None:
+            raise LauncherError("build", "tag-lock")
+        directory = self._open_lock_directory()
+        name = (
+            hashlib.sha256(
+                (app_tag + "\0" + migrate_tag).encode("utf-8")
+            ).hexdigest()
+            + ".lock"
+        )
+        try:
+            descriptor = os.open(
+                name,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=directory,
+            )
+        except OSError as exc:
+            raise LauncherError("build", "tag-lock") from exc
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise LauncherError("build", "tag-lock")
+            try:
+                fcntl.flock(
+                    descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB
+                )
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise LauncherError("build", "tag-busy") from exc
+                raise LauncherError("build", "tag-lock") from exc
+        except LauncherError:
+            os.close(descriptor)
+            raise
+        except OSError as exc:
+            os.close(descriptor)
+            raise LauncherError("build", "tag-lock") from exc
+        self._lock_fd = descriptor
+
+    def _release_tag_lock(self) -> None:
+        descriptor = self._lock_fd
+        self._lock_fd = None
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------
     # Build
     # ------------------------------------------------------------------
 
@@ -508,20 +607,27 @@ class ImageBuilder:
     def _tag_exists(self, tag: str) -> bool:
         result = self._run_docker(
             "build",
-            "tag-inspect",
-            "inspect tag",
+            "tag-probe",
+            "list tag",
             [
                 self.docker or "docker",
                 "image",
-                "inspect",
+                "ls",
+                "--filter",
+                "reference=" + tag,
                 "--format",
-                "{{json .}}",
-                tag,
+                "{{.Repository}}:{{.Tag}}",
             ],
             30,
             allow_failure=True,
         )
-        return not result.timed_out and result.exit_code == 0
+        if result.timed_out or result.exit_code != 0 or result.cleanup_failed:
+            raise LauncherError("build", "tag-probe")
+        if result.stdout == "":
+            return False
+        if result.stdout == tag + "\n":
+            return True
+        raise LauncherError("build", "tag-probe")
 
     def _build_command(self, role: str, dockerfile: str, tag: str) -> list[str]:
         if self.source_digest is None:
@@ -933,6 +1039,7 @@ class ImageBuilder:
         self._check_fixed_dockerfiles()
         self._check_bases()
         app_tag, migrate_tag = self._tags()
+        self._acquire_tag_lock(app_tag, migrate_tag)
         if self._tag_exists(app_tag) or self._tag_exists(migrate_tag):
             raise LauncherError("build", "tag-exists")
         self._build_one("app", APP_DOCKERFILE, app_tag)
@@ -996,6 +1103,7 @@ class ImageBuilder:
                             "kind": exc.kind,
                         }
         finally:
+            self._release_tag_lock()
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
         if self.failure is not None or self.interrupted is not None:

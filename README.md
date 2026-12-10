@@ -16,22 +16,30 @@ Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CN
 - 可运行 `linux/amd64` 镜像的 Docker 和 Compose v2 插件。确认 `docker compose up --help` 列出了 `--wait` 和 `--wait-timeout`；只有旧版 `docker-compose` 命令不够。
 - Bash、`jq`、`openssl`、`curl` 7.71 或更新版本，以及 GNU `timeout`。
 
-从仓库根目录构建并验收同一工作树的应用和迁移镜像。下面显式在仓库外的 `/tmp` 创建缓存目录，不依赖 `TMPDIR`：
+从仓库根目录构建并验收同一工作树的应用和迁移镜像。先在仓库外创建一次缓存根目录，同一终端后续重跑保留这个目录：
 
 ```bash
-root="$(mktemp -d /tmp/payment-hub-demo.XXXXXX)" &&
+cache_root="$(mktemp -d /tmp/payment-hub-demo.XXXXXX)"
+```
+
+首次构建执行下列命令。每次执行都会另建产物目录，并生成新的镜像标签后缀：
+
+```bash
+root="$(mktemp -d "${cache_root:?先创建缓存根目录}/run.XXXXXX")" &&
 suffix="$(openssl rand -hex 8)" &&
 TMPDIR="$root" CGO_ENABLED=1 GOMAXPROCS=2 python3 -B scripts/build-images.py \
-  --go "$(command -v go)" --cache-dir "$root/images" \
-  --artifact-root "$root/images/artifacts" --tag-suffix "demo-$suffix" --prepare-inputs \
-  && printf '镜像记录：%s\n' "$root/images/artifacts/build-record.json"
+  --go "$(command -v go)" --cache-dir "$cache_root/images" \
+  --artifact-root "$root/artifacts" --tag-suffix "demo-$suffix" --prepare-inputs \
+  && printf '镜像记录：%s\n' "$root/artifacts/build-record.json"
 ```
 
 首次准备可能下载构建依赖，但不访问支付渠道。确认镜像验收报告通过后，把上面的记录路径填入[演示手册第 1 节](docs/mock-refund-demo-guide.md#1-准备一对本地镜像)的 `record`，再在同一个 Bash 终端执行[第 2 节](docs/mock-refund-demo-guide.md#2-启动迁移并走完-http-闭环)的命令。演示会启动独立 PostgreSQL、应用迁移 `1–6`、等待 `/readyz`，最后只清理本次 Compose 项目。退款通知默认关闭，可按[手册第 5 节](docs/mock-refund-demo-guide.md#5-单独启用与核对退款成功通知)单独启用。
 
-重跑时从 `mktemp` 那行重新执行，让本轮使用新的产物目录和镜像标签。`--tag-suffix` 只改变本地标签，不改变构建与验收；即使指定后缀，只要选中的标签已存在，工具仍会报 `tag-exists`，不会覆盖或复用既有镜像。不传后缀时继续使用原来的源码摘要标签。
+重跑只执行第二段，不重新创建 `cache_root`。如果上一轮已准备好 Go 模块和固定基础镜像，即使后续构建或验收失败，也可以省略 `--prepare-inputs`，沿用已准备好的输入；仍会构建并执行完整验收。
 
-若镜像入口在准备 Go 模块时失败，而本机已有固定基础镜像，可复用下一节成功准备的 `$dbroot`：把镜像命令的 `--cache-dir` 改为 `"$dbroot"`、省略 `--prepare-inputs`，并为这次重跑使用新的空产物目录与新后缀。这样仍会执行镜像验收，不会把准备失败当作通过。
+`--tag-suffix` 只改变本地标签，不改变构建与验收。不传后缀时继续使用原来的源码摘要标签。所选标签已存在时会报 `tag-exists`；无法确认标签状态时也会停止。同一主机、同一用户运行此脚本时，同一对标签不能同时构建；这不协调其他主机、用户或直接调用 Docker 的命令。
+
+若上一轮未准备好 Go 模块，而本机已有固定基础镜像，也可把镜像命令的 `--cache-dir` 改为下一节已成功准备过的 `"$dbroot"`，省略 `--prepare-inputs`，其余仍按第二段执行。
 
 | 操作 | 预期看到 |
 |---|---|
