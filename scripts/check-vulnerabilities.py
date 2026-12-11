@@ -39,7 +39,7 @@ TOOL_PACKAGE = "golang.org/x/vuln/cmd/govulncheck"
 TOOL_VERSION = "v1.9.0"
 TOOL_COMMIT = "e672cbe8fbc8c76e28fcb6db0efd9ce354e0dac5"
 
-EXPECTED_GO_VERSION = "go1.27.4"
+EXPECTED_GO_VERSION = "go1.27.5"
 EXPECTED_GOOS = "linux"
 EXPECTED_GOARCH = "amd64"
 EXPECTED_CGO_ENABLED = "1"

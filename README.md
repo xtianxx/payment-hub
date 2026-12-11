@@ -12,7 +12,7 @@ Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CN
 
 先用 `git clone` 获取仓库并进入其根目录，不要用不含 Git 元数据的源码压缩包。需要：
 
-- Git、Go 1.27.4、Python 3，以及用于 cgo 和竞态检测的 C 编译器（如 GCC 或 Clang）。
+- Git、Go 1.27.5、Python 3，以及用于 cgo 和竞态检测的 C 编译器（如 GCC 或 Clang）。
 - 可运行 `linux/amd64` 镜像的 Docker 和 Compose v2 插件。确认 `docker compose up --help` 列出了 `--wait` 和 `--wait-timeout`；只有旧版 `docker-compose` 命令不够。
 - Bash、`jq`、`openssl`、`curl` 7.71 或更新版本，以及 GNU `timeout`。
 

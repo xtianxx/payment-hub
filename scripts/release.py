@@ -2195,7 +2195,7 @@ class Release:
         tool_dir = (
             Path(args.cache_dir).expanduser()
             / "tools"
-            / "go1.27.4-govulncheck-v1.9.0"
+            / "go1.27.5-govulncheck-v1.9.0"
         )
         _mkdir_private(vulnerability_root)
         vulnerability_argv = [

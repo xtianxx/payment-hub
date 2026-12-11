@@ -185,25 +185,25 @@ CI_STEP_NAMES = {
     "format": (
         "Isolate format Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Check tracked Go formatting",
     ),
     "vet": (
         "Isolate vet Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Run go vet",
     ),
     "build": (
         "Isolate build Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Run explicit Go build",
     ),
     "unit-tests": (
         "Isolate Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Run setup checks",
         "Check CI contract metadata",
         "Run foundation unit checks",
@@ -216,7 +216,7 @@ CI_STEP_NAMES = {
     "integration-tests": (
         "Isolate database foundation Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Run database foundation checks",
         "Verify cancellation cleanup with real PostgreSQL",
         "Summarize database foundation results",
@@ -226,7 +226,7 @@ CI_STEP_NAMES = {
     "image-acceptance": (
         "Isolate image acceptance Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Set up Docker 29.9.3 with containerd image store",
         "Verify Docker image store",
         "Build and accept paired images",
@@ -240,7 +240,7 @@ CI_STEP_NAMES = {
     "vulnerability-check": (
         "Isolate vulnerability Go config and caches",
         "Check out repository",
-        "Set up Go 1.27.4",
+        "Set up Go 1.27.5",
         "Run pinned vulnerability scan",
         "Summarize vulnerability scan results",
         "Export safe vulnerability report",
@@ -366,7 +366,7 @@ NIGHTLY_ACTION_COUNTS = {CHECKOUT: 1, SETUP_GO: 1, UPLOAD: 1}
 NIGHTLY_STEP_NAMES = (
     "Isolate vulnerability Go config and caches",
     "Check out repository",
-    "Set up Go 1.27.4",
+    "Set up Go 1.27.5",
     "Run pinned vulnerability scan",
     "Summarize vulnerability scan results",
     "Export safe vulnerability report",
@@ -544,7 +544,7 @@ RELEASE_UPLOAD_STEP_NAMES = (
     "Verify resolved candidate identity",
     "Isolate release Go config and caches",
     "Check out repository",
-    "Set up Go 1.27.4",
+    "Set up Go 1.27.5",
     "Set up Docker 29.9.3 with containerd image store",
     "Verify Docker image store",
     "Prepare handoff download directory",
@@ -562,7 +562,7 @@ RELEASE_INIT_STEP_NAMES = (
     "Verify resolved candidate identity",
     "Isolate initialization Go config and caches",
     "Check out repository",
-    "Set up Go 1.27.4",
+    "Set up Go 1.27.5",
     "Set up Docker 29.9.3 with containerd image store",
     "Verify Docker image store",
     "Prepare initialization download directory",
@@ -1382,7 +1382,7 @@ def _validate_checkout(
 def _validate_setup_go(
     job_id: str, job: dict[str, Any], add: Any, *, prefix: str
 ) -> None:
-    step = _find_step(job, "Set up Go 1.27.4")
+    step = _find_step(job, "Set up Go 1.27.5")
     if step is None:
         add(f"{prefix}-setup-go-missing", job_id)
         return
@@ -1391,7 +1391,7 @@ def _validate_setup_go(
     setup_with = step.get("with", {})
     if set(setup_with) != {"go-version", "check-latest", "cache"}:
         add(f"{prefix}-setup-go-with", job_id)
-    if setup_with.get("go-version") != "1.27.4":
+    if setup_with.get("go-version") != "1.27.5":
         add(f"{prefix}-setup-go-version", job_id)
     if setup_with.get("check-latest") is not False:
         add(f"{prefix}-setup-go-latest", job_id)

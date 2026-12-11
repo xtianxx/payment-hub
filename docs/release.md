@@ -484,7 +484,7 @@ PR绿灯不能代替main合并提交绿灯；发布门禁不会自动等待、�
 
 ## 固定输入与本地运行边界
 
-沿用Go1.27.4、原`go.mod`/`go.sum`、PG16.15、Goose v3.29.0及现有精确基础镜像摘要，不使用`latest`或自动升级。`deploy/Dockerfile.app`构建CGO0静态应用，宿主race检查仍使用CGO1；同一应用镜像同时用于normal与test模式，不为模式切换重构建。
+当前固定输入为Go1.27.5、仓库当前`go.mod`/`go.sum`（含本次x/net v0.64.0及MVS传递依赖的校验和）、PG16.15、Goose v3.29.0及现有精确基础镜像摘要，不使用`latest`或自动升级。`deploy/Dockerfile.app`构建CGO0静态应用，宿主race检查仍使用CGO1；同一应用镜像同时用于normal与test模式，不为模式切换重构建。
 
 PG-only基础文件为`deploy/compose.yaml`与`deploy/compose.test.yaml`。应用及一次性迁移使用可选`deploy/compose.app.yaml`叠加文件和固定profile `app`、`app-test`、`migrate`；支持的操作明确选择服务，不用裸up自动带起应用或迁移。正常应用不挂测试socket；测试应用仅挂本次私有目录，不挂Docker socket，不放宽为root或0777。
 

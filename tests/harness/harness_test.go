@@ -193,7 +193,7 @@ func t020SourceFixture(t *testing.T) string {
 	t.Helper()
 	root := t020TempDir(t)
 	files := map[string]string{
-		"go.mod":                      "module fixture\n\ngo 1.27.3\n",
+		"go.mod":                      "module fixture\n\ngo 1.27.5\n",
 		"go.sum":                      "",
 		"cmd/payment-hub/main.go":     "package main\nfunc main() {}\n",
 		"internal/app/app.go":         "package app\nconst marker = \"" + t020SourceMark + "\"\n",
@@ -894,7 +894,7 @@ func TestArtifactsReportShapeAndValidRecords(t *testing.T) {
 	if len(report.Faults) != 0 {
 		t.Fatal("t020 complete report has faults")
 	}
-	if runtime.Version() != "go1.27.4" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+	if runtime.Version() != "go1.27.5" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Fatal("t020 test environment is not the approved runtime")
 	}
 	if report.Versions.Go != runtime.Version() || report.Versions.Goos != runtime.GOOS || report.Versions.Goarch != runtime.GOARCH {

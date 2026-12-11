@@ -217,7 +217,7 @@ func TestMain(m *testing.M) {
 // command still means the current source built the scenario's binary.
 func us1BuildApplication(t *testing.T, repoRoot string) string {
 	t.Helper()
-	if runtime.Version() != "go1.27.4" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+	if runtime.Version() != "go1.27.5" || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Fatal("US1 runtime is not the approved Go/linux/amd64 build")
 	}
 	goTool := filepath.Join(runtime.GOROOT(), "bin", "go")
