@@ -1,6 +1,6 @@
 # HTTP Contract: Mock 退款成功通知
 
-**状态**：设计稿。[规格](../spec.md) · [数据模型](../data-model.md) · [验收指南](../quickstart.md)
+**状态**：本地 Mock 退款成功通知已实现。[规格](../spec.md) · [数据模型](../data-model.md) · [验收指南](../quickstart.md)
 
 Hub 向接入方投递，不是渠道回调，不新增 Hub 入站确认接口。现有[退款发起与查询](../../004-mock-full-refund/contracts/http-api.md)及[支付结果通知](../../003-payment-result-notification/contracts/notification-http.md)不变。
 
