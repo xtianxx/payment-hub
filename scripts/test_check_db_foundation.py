@@ -3531,15 +3531,15 @@ class SharedSetupLauncherConfigurationTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual(launcher_value, setup_value)
 
-    def test_go_1_27_4_pins_and_verified_builder_digest(self):
-        self.assertEqual(MOD.EXPECTED_GO_VERSION, "go1.27.4")
-        self.assertEqual(SETUP_MOD.EXPECTED_GO_VERSION, "go1.27.4")
-        self.assertEqual(MOD.EXPECTED_GO_DIRECTIVE, "1.27.4")
-        self.assertEqual(SETUP_MOD.EXPECTED_GO_DIRECTIVE, "1.27.4")
+    def test_go_1_27_5_pins_and_verified_builder_digest(self):
+        self.assertEqual(MOD.EXPECTED_GO_VERSION, "go1.27.5")
+        self.assertEqual(SETUP_MOD.EXPECTED_GO_VERSION, "go1.27.5")
+        self.assertEqual(MOD.EXPECTED_GO_DIRECTIVE, "1.27.5")
+        self.assertEqual(SETUP_MOD.EXPECTED_GO_DIRECTIVE, "1.27.5")
         self.assertEqual(
             MOD.GO_BUILDER_IMAGE,
-            "docker.io/library/golang:1.27.4-bookworm"
-            "@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea",
+            "docker.io/library/golang:1.27.5-bookworm"
+            "@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4",
         )
         self.assertNotIn("1.27.3", MOD.GO_BUILDER_IMAGE)
 

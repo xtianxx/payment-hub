@@ -498,7 +498,7 @@ T024–T041据对应证据完成并更新quickstart；T023当前测试通过，�
 
 下文各批次数字是历史快照。本阶段的必需绑定为默认检查 56 项（54 个根测试、2 个焦点子项）和数据库检查 26 项（四个包），包括当时新增的 `TestReleaseGates` 与 `TestHTTPDemo`。T070–T075 历史本机验收见 `artifacts/phase6/local-image-acceptance.json`；其中 605 项 Python 测试及旧镜像清单不能替代后续交付的复验。
 
-已实现的本地入口如下；`GO`必须指向已准备的Go1.27.4绝对路径，`CACHE`为仓库外缓存，`OUT`每次使用全新绝对目录。不要把占位变量原样当作可执行环境。
+已实现的本地入口如下；`GO`必须指向已准备的Go1.27.5绝对路径，`CACHE`为仓库外缓存，`OUT`每次使用全新绝对目录。不要把占位变量原样当作可执行环境。
 
 ```sh
 bash scripts/check.sh --scope format --go "$GO" --cache-dir "$CACHE" --artifact-root "$OUT"

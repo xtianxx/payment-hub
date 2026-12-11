@@ -39,7 +39,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import ci_checks  # noqa: E402
 
 EXPECTED_PLATFORM = "linux/amd64"
-EXPECTED_GO = "go1.27.4"
+EXPECTED_GO = "go1.27.5"
 EXPECTED_PG = "16.15"
 EXPECTED_GOOSE = "v3.29.0"
 POSTGRES_IMAGE = (

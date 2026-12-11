@@ -52,8 +52,8 @@ SOURCE_LABEL = check_images.SOURCE_LABEL
 BUILD_RECORD_SCHEMA = check_images.BUILD_RECORD_SCHEMA
 POSTGRES_IMAGE = check_images.POSTGRES_IMAGE
 GO_BUILDER_IMAGE = (
-    "docker.io/library/golang:1.27.4-bookworm"
-    "@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea"
+    "docker.io/library/golang:1.27.5-bookworm"
+    "@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4"
 )
 DEBIAN_IMAGE = (
     "docker.io/library/debian:bookworm-slim"

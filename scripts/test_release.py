@@ -1291,7 +1291,7 @@ class PrepareTests(ReleaseTestBase):
         self.assertEqual(len(vulnerability_calls), 1)
         self.assertEqual(
             arg(vulnerability_calls[0]["argv"], "--tool-dir"),
-            str(self.base / "cache" / "tools" / "go1.27.4-govulncheck-v1.9.0"),
+            str(self.base / "cache" / "tools" / "go1.27.5-govulncheck-v1.9.0"),
         )
         self.assertEqual(fake.builder_calls, 1)
         builder_calls = [call for call in fake.calls if "build-images.py" in " ".join(call["argv"])]
@@ -1452,7 +1452,7 @@ class PrepareTests(ReleaseTestBase):
         tool_dir = arg(calls[0]["argv"], "--tool-dir")
         self.assertEqual(
             tool_dir,
-            str(self.base / "cache" / "tools" / "go1.27.4-govulncheck-v1.9.0"),
+            str(self.base / "cache" / "tools" / "go1.27.5-govulncheck-v1.9.0"),
         )
         self.assertFalse(tool_dir.startswith(str(root)))
         self.assertNotIn("--prepare-tool", calls[0]["argv"])

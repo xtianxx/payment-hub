@@ -2598,7 +2598,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
             {issue.kind for issue in self._issues_for_mutation(text)},
         )
         text = self._mutate_init(
-            "          go-version: \"1.27.4\"\n",
+            "          go-version: \"1.27.5\"\n",
             "          go-version: \"1.27.3\"\n",
         )
         self.assertIn(
