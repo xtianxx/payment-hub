@@ -68,7 +68,7 @@ WWW-Authenticate: Bearer realm="payment-hub"
 ### 配置与安全边界
 
 - 密钥及接入方身份从运行配置加载；缺失或无效时启动失败，不提供默认密钥或免鉴权兜底。接入方标识仍须符合数据模型的格式规则。
-- 使用随机生成的演示密钥，不将密钥写入 Git、日志或错误响应；本文件不创建真实密钥，具体配置操作留到运行设计阶段。
+- 使用随机生成的演示密钥，不将密钥写入 Git、日志或错误响应；运行配置见[验收指南](../quickstart.md)。
 - 本地 HTTP 仅作为受控演示例外；跨不可信网络或公网必须使用 HTTPS。Bearer 本身不加密，不能将演示级鉴权宣称为生产安全已就绪。
 - 首期不提供密钥发放、登录或管理接口，不扩大为商户管理系统；缓存、媒体类型和请求体大小按下节约定。
 
@@ -367,13 +367,11 @@ Location: /api/v1/payments/8b3e19bd-909a-467d-94c7-bf713984f03c
 
 - 不提供修改金额、删除订单、重置付款、强制成功或强制失败的入口。
 - Mock 场景控制不作为商城业务入口，也不由普通付款请求指定结果。
-- 本轮不注册其他查询别名或管理路径。健康检查和可信测试准备方式留待运行与验证设计，不在本轮补充路径。
+- 支付业务接口不提供其他查询别名或管理路径。就绪检查见 [API 文档入口](../../../docs/api/README.md#运维接口)，不属于支付业务契约。
 
-## 第 3 阶段完成边界与后续事项
+## 当前实现与验收
 
-- 已完成当前范围三个业务入口的业务路径、定位、鉴权、输入、响应、状态码及 HTTP 边界设计评审，不表示真实请求处理已经符合合同。
-- 对照规格验收场景的接口、数据库、并发、故障与重启验证设计见 [plan.md](../plan.md)；实际实现、可执行测试及运行证据仍属后续工作。
-- 本文件只定义三个业务入口，运行就绪与可信测试准备的设计分别记录在计划中，不在本合同新增路径；也不生成配置、迁移、CI 或发布产物。
+三个 Mock 支付入口均已实现。运行步骤与接口、数据库、并发、故障和重启的验收入口见[验收指南](../quickstart.md)；原设计与验证计划见[技术计划](../plan.md)。具体验收结果以对应执行记录为准。
 
 ## HTTP 语义依据
 
@@ -384,5 +382,3 @@ Location: /api/v1/payments/8b3e19bd-909a-467d-94c7-bf713984f03c
 - [MDN：415 Unsupported Media Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/415)
 - [MDN：413 Content Too Large](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/413)
 - [MDN：Cache-Control](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control)
-
-当前范围接口设计已纳入批准的技术计划，不表示功能测试已经通过；后续 tasks、implement、部署或推送仍需单独授权，本次文档提交遵循用户要求的独立审查前提。
