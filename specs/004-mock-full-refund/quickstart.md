@@ -17,7 +17,7 @@
      --artifact-root "$root/artifacts"
    ```
 
-   迁移回退验收固定使用 `74fc63f9b8110bb363e39cf0a081ea7669a7b662`。启动器可从本地已有 Git 对象准备临时独立检出；如果浅克隆没有该对象，须显式提供该 SHA 的干净检出目录（`--refund-baseline-root /absolute/path` 或 `PAYMENT_HUB_REFUND_BASELINE_ROOT`），不会联网补取或用当前源码替代。预先供应的目录不会被启动器删除。
+   迁移回退验收固定使用 `74fc63f9b8110bb363e39cf0a081ea7669a7b662`。启动器可从本地已有 Git 对象准备临时独立检出；如果浅克隆没有该对象，须显式提供该 SHA 的干净检出目录（`--refund-baseline-root /absolute/path` 或 `PAYMENT_HUB_REFUND_BASELINE_ROOT`），Git 对象不会联网补取，也不会用当前源码替代。预先供应的目录不会被启动器删除。使用 `--download-modules` 时，启动器在核对固定 SHA 与干净状态后，会用受控 HTTPS/sumdb 为旧基线自身的 `go.mod`/`go.sum` 预取模块；预取使用同源私有副本，不写存活检出，随后仍以离线 `GOPROXY=off` 执行 `go -C <旧检出> build -mod=readonly`。未加该开关时不联网，缺模块即失败。
 
 3. 开发时先在启动器准备好的隔离环境定向运行下列用例，核对目标实际运行且未跳过。旧的 `PAYMENT_HUB_TEST_DATABASE_URL` 只供原验收库，不能作为退款连接的回退配置：
 

@@ -3071,6 +3071,214 @@ class RefundDatabaseLauncherTests(unittest.TestCase):
             self.launcher.prepare_refund_baseline()
         self.assertEqual(raised.exception.kind, "source-sha")
 
+    def _write_refund_baseline_modules(self) -> Path:
+        baseline = Path(self.temp.name) / "baseline-modules"
+        baseline.mkdir()
+        (baseline / "go.mod").write_text(
+            "module payment-hub\n\ngo 1.27.4\n", encoding="utf-8"
+        )
+        (baseline / "go.sum").write_text(
+            "example.invalid v1.0.0 h1:fixture\n", encoding="utf-8"
+        )
+        return baseline
+
+    def _fake_refund_baseline_build(self, argv: list[str]):
+        binary = Path(argv[argv.index("-o") + 1])
+        binary.write_text("fake-baseline-binary", encoding="utf-8")
+        binary.chmod(0o700)
+        return completed(argv, 0, "", "")
+
+    def test_refund_baseline_downloads_modules_then_builds_offline(self):
+        baseline = self._write_refund_baseline_modules()
+        self.launcher.args.download_modules = True
+        self.launcher.go_env = self.launcher._go_environment()
+        self.launcher.offline_go_env = self.launcher._offline_go_environment()
+        events: list[str] = []
+        staged: dict[str, object] = {}
+
+        def fake_run(stage, kind, name, argv, env, timeout, allow_failure=False):
+            if kind == "modules":
+                scratch = Path(argv[2])
+                staged["root"] = scratch
+                staged["go_mod"] = (scratch / "go.mod").read_bytes()
+                staged["go_sum"] = (scratch / "go.sum").read_bytes()
+                staged["env"] = dict(env)
+                staged["timeout"] = timeout
+                events.append("download")
+                return completed(argv, 0, "", "")
+            if kind == "identity":
+                events.append("identity")
+                return completed(
+                    argv,
+                    0,
+                    "build\tvcs.revision=" + MOD.REFUND_BASELINE_SHA
+                    + "\nvcs.modified=false\n",
+                    "",
+                )
+            raise AssertionError(kind)
+
+        def fake_build(*args, **kwargs):
+            events.append("build")
+            return self._fake_refund_baseline_build(args[3])
+
+        self.launcher._run = mock.Mock(side_effect=fake_run)
+        self.launcher._run_process_group = mock.Mock(side_effect=fake_build)
+
+        def fake_verify(root):
+            self.assertEqual(root, baseline)
+            events.append("verify")
+
+        with mock.patch.object(
+            self.launcher,
+            "_resolve_refund_baseline_source",
+            return_value=(baseline, "explicit"),
+        ), mock.patch.object(
+            self.launcher,
+            "_verify_refund_baseline_source",
+            side_effect=fake_verify,
+        ):
+            self.launcher.prepare_refund_baseline()
+
+        self.assertEqual(
+            events, ["verify", "download", "verify", "build", "identity"]
+        )
+        self.assertEqual(staged["go_mod"], (baseline / "go.mod").read_bytes())
+        self.assertEqual(staged["go_sum"], (baseline / "go.sum").read_bytes())
+        self.assertEqual(
+            staged["timeout"], MOD.BUDGETS["go_mod_download_seconds"]
+        )
+        self.assertNotEqual(staged["root"], baseline)
+        self.assertFalse(staged["root"].exists())
+        self.assertEqual(staged["env"]["GOPROXY"], "https://proxy.golang.org")
+        self.assertEqual(staged["env"]["GOSUMDB"], "sum.golang.org")
+        self.assertEqual(staged["env"]["GOFLAGS"], "-mod=readonly")
+        build_call = self.launcher._run_process_group.call_args
+        self.assertIsNotNone(build_call)
+        build_argv = build_call.args[3]
+        build_env = build_call.args[4]
+        self.assertEqual(build_argv[:3], [self.launcher.go, "-C", str(baseline)])
+        self.assertIn("-mod=readonly", build_argv)
+        self.assertEqual(build_env["GOPROXY"], "off")
+        self.assertEqual(build_env["GOSUMDB"], "off")
+
+    def test_refund_baseline_without_download_stays_offline(self):
+        baseline = self._write_refund_baseline_modules()
+        events: list[str] = []
+
+        def fake_run(stage, kind, name, argv, env, timeout, allow_failure=False):
+            self.assertEqual(kind, "identity")
+            events.append("identity")
+            return completed(
+                argv,
+                0,
+                "build\tvcs.revision=" + MOD.REFUND_BASELINE_SHA
+                + "\nvcs.modified=false\n",
+                "",
+            )
+
+        def fake_build(*args, **kwargs):
+            events.append("build")
+            return self._fake_refund_baseline_build(args[3])
+
+        self.launcher._run = mock.Mock(side_effect=fake_run)
+        self.launcher._run_process_group = mock.Mock(side_effect=fake_build)
+
+        def fake_verify(root):
+            self.assertEqual(root, baseline)
+            events.append("verify")
+
+        with mock.patch.object(
+            self.launcher,
+            "_resolve_refund_baseline_source",
+            return_value=(baseline, "explicit"),
+        ), mock.patch.object(
+            self.launcher,
+            "_verify_refund_baseline_source",
+            side_effect=fake_verify,
+        ):
+            self.launcher.prepare_refund_baseline()
+
+        self.assertEqual(events, ["verify", "build", "identity"])
+        self.assertFalse(
+            any(
+                "download" in call.args[3]
+                for call in self.launcher._run.call_args_list
+            )
+        )
+        build_env = self.launcher._run_process_group.call_args.args[4]
+        self.assertEqual(build_env["GOPROXY"], "off")
+        self.assertEqual(build_env["GOSUMDB"], "off")
+
+    def test_refund_baseline_download_failure_blocks_build(self):
+        baseline = self._write_refund_baseline_modules()
+        self.launcher.args.download_modules = True
+        self.launcher.go_env = self.launcher._go_environment()
+        self.launcher.offline_go_env = self.launcher._offline_go_environment()
+
+        def fake_run(stage, kind, name, argv, env, timeout, allow_failure=False):
+            self.assertEqual(kind, "modules")
+            raise MOD.LauncherError(
+                "refund-baseline", "modules", "command failed with exit 1"
+            )
+
+        self.launcher._run = mock.Mock(side_effect=fake_run)
+        self.launcher._run_process_group = mock.Mock()
+        verify = mock.Mock()
+        with mock.patch.object(
+            self.launcher,
+            "_resolve_refund_baseline_source",
+            return_value=(baseline, "explicit"),
+        ), mock.patch.object(
+            self.launcher,
+            "_verify_refund_baseline_source",
+            verify,
+        ):
+            with self.assertRaises(MOD.LauncherError) as raised:
+                self.launcher.prepare_refund_baseline()
+
+        self.assertEqual(
+            (raised.exception.stage, raised.exception.kind),
+            ("refund-baseline", "modules"),
+        )
+        self.launcher._run_process_group.assert_not_called()
+        self.assertEqual(verify.call_count, 1)
+
+    def test_refund_baseline_module_mutation_blocks_build(self):
+        baseline = self._write_refund_baseline_modules()
+        self.launcher.args.download_modules = True
+        self.launcher.go_env = self.launcher._go_environment()
+        self.launcher.offline_go_env = self.launcher._offline_go_environment()
+
+        def fake_run(stage, kind, name, argv, env, timeout, allow_failure=False):
+            self.assertEqual(kind, "modules")
+            scratch = Path(argv[2])
+            with (scratch / "go.sum").open("a", encoding="utf-8") as handle:
+                handle.write("tampered\n")
+            return completed(argv, 0, "", "")
+
+        self.launcher._run = mock.Mock(side_effect=fake_run)
+        self.launcher._run_process_group = mock.Mock()
+        verify = mock.Mock()
+        with mock.patch.object(
+            self.launcher,
+            "_resolve_refund_baseline_source",
+            return_value=(baseline, "explicit"),
+        ), mock.patch.object(
+            self.launcher,
+            "_verify_refund_baseline_source",
+            verify,
+        ):
+            with self.assertRaises(MOD.LauncherError) as raised:
+                self.launcher.prepare_refund_baseline()
+
+        self.assertEqual(
+            (raised.exception.stage, raised.exception.kind),
+            ("refund-baseline", "modules"),
+        )
+        self.assertIn("changed during download", raised.exception.message)
+        self.launcher._run_process_group.assert_not_called()
+        self.assertEqual(verify.call_count, 1)
+
     def test_refund_baseline_cleanup_never_removes_an_explicit_root(self):
         explicit = Path(self.temp.name) / "explicit-baseline"
         explicit.mkdir()

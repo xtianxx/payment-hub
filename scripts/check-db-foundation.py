@@ -40,6 +40,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -3562,10 +3563,87 @@ class Launcher:
                 "refund baseline worktree is not clean",
             )
 
+    def _refund_baseline_module_hashes(self, root: Path) -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for name in ("go.mod", "go.sum"):
+            path = root / name
+            if not path.is_file():
+                raise LauncherError(
+                    "refund-baseline",
+                    "modules",
+                    f"fixed baseline {name} is missing",
+                )
+            hashes[name] = sha256_file(path)
+        return hashes
+
+    def _prepare_refund_baseline_modules(self, root: Path) -> None:
+        """Populate the module cache from a private copy of the fixed baseline.
+
+        The verified checkout is never handed to a module-writing command. The
+        private copy preserves its go.mod and go.sum byte-for-byte; both the
+        copy and the surviving checkout are re-hashed after the bounded
+        download. The baseline build itself remains fully offline.
+        """
+        before = self._refund_baseline_module_hashes(root)
+        try:
+            scratch_context = tempfile.TemporaryDirectory(
+                prefix="payment-hub-refund-baseline-modules-",
+                dir=str(self.cache),
+            )
+        except OSError as exc:
+            raise LauncherError(
+                "refund-baseline",
+                "modules",
+                "could not create baseline module staging directory",
+            ) from exc
+        with scratch_context as raw:
+            scratch = Path(raw)
+            for name in ("go.mod", "go.sum"):
+                try:
+                    shutil.copy2(root / name, scratch / name)
+                except OSError as exc:
+                    raise LauncherError(
+                        "refund-baseline",
+                        "modules",
+                        "could not stage baseline module files",
+                    ) from exc
+            staged = self._refund_baseline_module_hashes(scratch)
+            if staged != before:
+                raise LauncherError(
+                    "refund-baseline",
+                    "modules",
+                    "staged baseline module files do not match the checkout",
+                )
+            download_env = dict(self.go_env)
+            download_env["GOFLAGS"] = "-mod=readonly"
+            self._run(
+                "refund-baseline",
+                "modules",
+                "refund baseline module download",
+                [self.go, "-C", str(scratch), "mod", "download", "all"],
+                download_env,
+                BUDGETS["go_mod_download_seconds"],
+            )
+            if self._refund_baseline_module_hashes(scratch) != staged:
+                raise LauncherError(
+                    "refund-baseline",
+                    "modules",
+                    "baseline module files changed during download",
+                )
+        if self._refund_baseline_module_hashes(root) != before:
+            raise LauncherError(
+                "refund-baseline",
+                "modules",
+                "baseline module files changed during preparation",
+            )
+
     def prepare_refund_baseline(self) -> None:
         """Build the fixed pre-refund application from a verified checkout."""
         root, source = self._resolve_refund_baseline_source()
         self._verify_refund_baseline_source(root)
+        if self.args.download_modules:
+            self._prepare_refund_baseline_modules(root)
+            self._verify_refund_baseline_source(root)
 
         build_dir = (
             self.cache / REFUND_BASELINE_DIR_NAME / (self.run_id + "-bin")
@@ -4618,7 +4696,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Explicitly allow go mod download all via proxy.golang.org and "
-            "sum.golang.org; otherwise module operations are readonly/offline."
+            "sum.golang.org for the current module and, from a private copy, "
+            "the fixed refund baseline go.mod/go.sum; the baseline build "
+            "remains readonly/offline."
         ),
     )
     parser.add_argument(

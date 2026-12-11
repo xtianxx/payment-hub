@@ -369,7 +369,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         )
 
     def test_verify_go_rejects_any_other_1_27_patch(self):
-        for value in ("go1.27.6", "go1.27.2"):
+        for value in ("go1.27.6", "go1.27.4", "go1.27.2"):
             with self.subTest(value=value):
                 runner = FakeRunner(go_version=value)
                 with mock.patch.object(MOD, "_run_bounded", side_effect=runner):
@@ -602,6 +602,11 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
                 "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
             ),
             "missing-first-line": (
+                "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
+                "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
+            ),
+            "previous-go-version": (
+                "/tmp/tool/govulncheck: go1.27.4\n"
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
             ),

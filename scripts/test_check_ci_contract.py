@@ -2599,7 +2599,7 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         )
         text = self._mutate_init(
             "          go-version: \"1.27.5\"\n",
-            "          go-version: \"1.27.3\"\n",
+            "          go-version: \"1.27.4\"\n",
         )
         self.assertIn(
             "release-init-setup-go-version",
