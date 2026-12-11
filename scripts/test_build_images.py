@@ -99,7 +99,7 @@ class BuilderTestCase(unittest.TestCase):
         self.repo = self.base / "repo"
         write(
             self.repo / "go.mod",
-            "module payment-hub\n\ngo 1.27.4\n",
+            "module payment-hub\n\ngo 1.27.5\n",
         )
         write(
             self.repo / "go.sum",
@@ -279,7 +279,7 @@ class BuilderTestCase(unittest.TestCase):
         if self.state["fail_build"] and self.state["fail_build"] in joined:
             return check_images.ProcResult(1, "", "", False, 0.01)
         if self.state["mutate_go_mod"] and "Dockerfile.app" in joined:
-            write(self.repo / "go.mod", "module payment-hub\n\ngo 1.27.4\n// changed\n")
+            write(self.repo / "go.mod", "module payment-hub\n\ngo 1.27.5\n// changed\n")
         return check_images.ProcResult(0, self.state["stdout_canary"], "", False, 0.01)
 
     def inspect_command(self, argv):

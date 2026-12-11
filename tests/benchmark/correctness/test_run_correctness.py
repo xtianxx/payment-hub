@@ -167,10 +167,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(errors, 0)
 
     def test_go_version_helpers(self) -> None:
-        self.assertEqual(run_correctness._version_tuple("1.27.4"), (1, 27, 4))
+        self.assertEqual(run_correctness._version_tuple("1.27.5"), (1, 27, 5))
         self.assertEqual(run_correctness._go_output_version(
-            "go version go1.27.4 linux/amd64"
-        ), (1, 27, 4))
+            "go version go1.27.5 linux/amd64"
+        ), (1, 27, 5))
         self.assertIsNone(run_correctness._version_tuple("not-a-version"))
 
     def test_run_iterates_declared_stages_and_stops_on_failure(self) -> None:

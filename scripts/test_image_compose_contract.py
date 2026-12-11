@@ -48,8 +48,8 @@ COMPOSE_CONFIG_FLAGS = ("--no-interpolate", "--no-normalize", "--no-path-resolut
 COMPOSE_PROFILES = ("app", "app-test", "migrate")
 
 EXPECTED_GO_BUILDER = (
-    "docker.io/library/golang:1.27.4-bookworm"
-    "@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea"
+    "docker.io/library/golang:1.27.5-bookworm"
+    "@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4"
 )
 EXPECTED_RUNTIME = (
     "docker.io/library/debian:bookworm-slim"
@@ -99,12 +99,12 @@ MIGRATE_ENV_KEYS = {"GOOSE_DRIVER", "GOOSE_DBSTRING", "TZ", "HOME"}
 # None for the TDD red step and filled after their fixed contents are written.
 FROZEN_SHA256 = {
     ".dockerignore": "a52495f2a13adc2da7c07ec2950082b6f3177e629b5551583f2b6b4dd986e4b7",
-    "go.mod": "237e726d401fd3280a9de3b269df8a30aee2096c235b8089a4466c1e2fdb4af7",
-    "go.sum": "663e60a79c2715386ae36d61fb1da71a1478a8d62e0108df56e260578213ebd8",
+    "go.mod": "d22fa82c9075432d6f191a3c0e739676407779fb02a10aa4e5e87fd234e31bfe",
+    "go.sum": "b93fa791d31abae64a569391d7e637d250da14f7975f98b56d5a18ca3612574a",
     "deploy/compose.yaml": "aa992418cd960cc9c8f55089119519dd61e2a559090659fcb5e1f2d7757bc68a",
     "deploy/compose.test.yaml": "0b6e3127d6c540506b2b4af1590b17972e8d61e7e006819c94c891f66f05eb04",
-    "deploy/Dockerfile.app": "e0b99f8fefd6741ed98e80449271232606bdc5d3e9713d4badc42e4951683698",
-    "deploy/Dockerfile.migrate": "00f0c3d8468342032a7ba1d4e5573a24d8710f9e6a267a2520e1b3bf03f61fa2",
+    "deploy/Dockerfile.app": "c7d97e05b39fe4ca6722841bc6d039111bb4824f81b8ff36740cd304a2ea35f6",
+    "deploy/Dockerfile.migrate": "00b6b823dd634bfbe3f3d276178dc55f75dfc990514cb341c5c52872fa790e29",
     "deploy/goose-entrypoint.sh": "0c7f35a1d6a0bc40c46b8a1f1056463d8003328053c276216953c785afb2160a",
     "deploy/compose.app.yaml": "fe5dffdbcc2922d6b5d8755734eb6dfbfec0e9eb37e3c337f15d17c9e1f251ed",
 }

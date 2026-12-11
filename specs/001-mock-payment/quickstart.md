@@ -16,7 +16,7 @@
 
 **依据**: [plan.md](plan.md)、[spec.md](spec.md)、[data-model.md](data-model.md)、[HTTP 合同](contracts/http-api.md)。
 
-本文不新增业务能力。0.1–0.3记录基础与US1/US2历史验收，0.4给出当前三故事合流入口；第1–7节还包含完整MVP/镜像发布的后续目标，不表示所有步骤已获验收。
+本文不新增业务能力。0.1–0.3记录基础与US1/US2历史验收，0.4保留US3历史归档入口，0.5记录审查修复后的接受结果；第1–7节还包含完整MVP/镜像发布的后续目标，不表示所有步骤已获验收。
 
 所有业务与故障演示均使用模拟数据，不处理真实资金、真实支付凭据或个人信息。后续完整流程中的“应当”均为目标行为，不是本次执行结果。
 
@@ -78,11 +78,11 @@ tests/benchmark/run-k6.sh client-loss \
 
 ### 0.1 当前可执行：数据库与运行基础验证
 
-已有Go1.27.4、C编译器、Python3、本地Docker unix daemon及Compose后，从仓库根运行。以下工具链/缓存路径对应本轮已核实的本机准备，不授权在其他机器自动安装；其他机器传入已准备Go的绝对路径与仓库外缓存路径。`/tmp/opencode` 为本机已存在的临时目录，其他环境可使用其受控临时目录。
+已有与仓库`go.mod`一致的Go1.27.5、C编译器、Python3、本地Docker unix daemon及Compose后，从仓库根运行。以下工具链/缓存路径对应本轮已核实的本机准备，不授权在其他机器自动安装；其他机器传入已准备Go的绝对路径与仓库外缓存路径。`/tmp/opencode` 为本机已存在的临时目录，其他环境可使用其受控临时目录。
 
 ```sh
 TMPDIR=/tmp/opencode python3 -B scripts/check-db-foundation.py \
-  --go "$HOME/.cache/payment-hub/toolchains/go1.27.4/bin/go" \
+  --go "$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64/bin/go" \
   --cache-dir "$HOME/.cache/payment-hub" \
   --prepare-images --cleanup-owned-resources \
   --artifact-root "$PWD/artifacts"
@@ -112,7 +112,7 @@ TMPDIR=/tmp/opencode python3 -B scripts/check-db-foundation.py \
 (
   set -eu
   cache="$HOME/.cache/payment-hub"
-  go="$cache/toolchains/go1.27.4/bin/go"
+  go="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64/bin/go"
   export PATH="$(dirname "$go"):$PATH"
   export GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS=
   export XDG_CONFIG_HOME="$cache/config" GOPATH="$cache/gopath"
@@ -130,7 +130,7 @@ TMPDIR=/tmp/opencode python3 -B scripts/check-db-foundation.py \
 ```
 
 - US1合并时默认门禁为38个必需根＋R1焦点子测试，共39项；DB四包、11项。本批US2接线后的当前清单为40个根＋2个焦点子测试，共42项，DB仍选择`internal/postgres`、`internal/mock`、`tests/harness`、`tests`四包，增加至18项；这些是必需项而非全套测试总数，执行结果须以当前合流验收为准。普通`go test ./...`不执行integration标签的真实故事测试。整批监督570秒、默认包90秒、integration包120秒不变；超时后的kill/reap与报告时间不包含在570秒内。
-- 模块缓存准备好后，先运行`python3 -B scripts/check-ci-contract.py --go "$HOME/.cache/payment-hub/toolchains/go1.27.4/bin/go"`；它比较普通/integration两次真实`go list`元数据，拒绝新增integration文件所在包未被数据库启动器选择，并核对清单和工作流合同，不运行数据库或下载模块。嵌套`tests/**/*.go`、`scripts/*.py`、`migrations/*.sql`自动纳入输入清单；新增必需行为仍须维护明确测试绑定，不能仅靠文件扫描。
+- 模块缓存准备好后，先运行`python3 -B scripts/check-ci-contract.py --go "$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.5.linux-amd64/bin/go"`；它比较普通/integration两次真实`go list`元数据，拒绝新增integration文件所在包未被数据库启动器选择，并核对清单和工作流合同，不运行数据库或下载模块。嵌套`tests/**/*.go`、`scripts/*.py`、`migrations/*.sql`自动纳入输入清单；新增必需行为仍须维护明确测试绑定，不能仅靠文件扫描。
 - 工作流摘要用`check-ci-contract.py --summary default|db`从常量生成；默认摘要的`package-count`仅指必需项绑定包数，并非实际执行包总数。`CI gate`以`always()`收口三个执行job，只有全部success通过，失败/取消/跳过/缺失结果均失败。源码新增此job不等于远端已注册或成为required check：后续获授权提交/推送并完成首次运行后，仓库管理员须配置分支保护或ruleset要求`CI gate`，再核对实际阻断；本批不修改远端设置，也不启用CD。
 - `tests`包自行构建正常`cmd/payment-hub`，成功/FAILED各用独立实验，经真实POST、两种GET及PG逐列检查；重启场景停止并启动同一二进制，父Observer和数据库跨代保留，核对订单事实不变、付款调用仍1次。非法请求无业务效果，另核对真实TCP的4096接受、4097拒绝、无Content-Length的chunked超限及原始连接拒绝。
 - FAILED仅由可信testmode私有UDS的一次性结果指令建立，绑定实际订单/进程代次/call序号；实际Mock提交结果证明消费，未消费或Seal异常不通过。正常关闭testmode仍默认成功。业务请求不能指定失败，不使用预置FAILED行或另一fixture二进制，不支持本批未验收的“指令＋答复隐藏”组合。
@@ -154,11 +154,11 @@ TMPDIR=/tmp/opencode python3 -B scripts/check-db-foundation.py \
 
 外部审查随后确认原T050混合请求没有独立服务端重叠证明，本批补独立屏障及必需报告字段后，fresh run `7757e1e6fd034e75a5b7c0f09b778d8e`已通过18/18、四包、US1六/US2八场景和安全导出；父核对初始等待者2与混合等待者2的独立来源、混合200/409、付款和效果不增加及资源缺席，接受记录见`artifacts/us2/review-mixed-concurrency/validation/parent-acceptance.json`。同期467项Python及真实metadata通过，untagged vet/default42复用有效结果，未重跑漏洞扫描/取消实验；117项当前输入稳定。前述813b等旧run不包含新混合证明，不冒称覆盖当前字段。US2历史报告、首次失败及夹具命名空间修复证据均保留。T023历史缺证继续披露；本批已本地提交、尚未推送、尚未运行远端CI，此指南不授权US3、镜像、发布/CD或Git推送。
 
-### 0.4 US3首次本机验收与可执行入口（历史快照；当前结果见0.5）
+### 0.4 US3首次本机验收与历史归档入口（历史快照；后续结果见0.5）
 
 正常业务仍只使用既有POST及两种GET：未知时查询核实，可靠匹配才能确认；无Mock匹配不证明从未付款，不提供补付、重置或后台自动恢复。普通已确认GET不访问Mock或新增追踪。先读UNKNOWN的在途核实若遇到另一请求先确认，后来的故障/错配不能降级原确认；追踪保存失败须明确返回`TRACE_SAVE_ERROR`，不能冒称该次记录已保存。
 
-以下是当前完整本机入口，使用已准备的固定工具链、离线缓存和子shell环境；不自动安装、下载或升级。每次使用新的`root`，遇到任何失败立即停止并检查安全报告，不盲重试。
+以下代码块是当时批次的归档入口，已不可作为现行入口直接照跑；其中 Go1.27.4 路径等历史内容保留原样。现行可执行入口见0.1、0.2及仓库现行文档。归档命令当时使用已准备的固定工具链、离线缓存和子shell环境；不自动安装、下载或升级。每次使用新的`root`，遇到任何失败立即停止并检查安全报告，不盲重试。
 
 ```sh
 (
@@ -185,7 +185,7 @@ python3 -B scripts/ci_checks.py export-reports --report-dir "$root/reports" \
 )
 ```
 
-- 首次US3快照默认必需绑定53项（51根＋2个焦点），当前审查修复后为55项，见0.5；DB24项，仍为固定四包，launcher无故事选择参数。整批570秒、integration包120秒、业务10秒/Mock3秒/DB2秒/一次收尾2秒不变。镜像缺失须先取得明确准备许可，不能静默加`--prepare-images`。
+- 首次US3快照默认必需绑定53项（51根＋2个焦点），审查修复后为55项，见0.5；DB24项，仍为固定四包，launcher无故事选择参数。整批570秒、integration包120秒、业务10秒/Mock3秒/DB2秒/一次收尾2秒不变。镜像缺失须先取得明确准备许可，不能静默加`--prepare-images`。
 - 可信固定场景只走私有UDS，US3显式`PAYMENT_HUB_TEST_CONTROL_VERSION=2`，v1默认且严格不变；版本值本身不能开启testmode。场景不接受商城字段、任意SQL或自由JSON，也不修改Mock已保存结果或`processed_at`。250ms是受控查询子期限；报告区分配置期限与含应用证明开销的实测耗时，不替代默认3秒期限测试。
 - 24场景分别覆盖未知确认、故障、真实无匹配、暂不可见、四类错配、提交不明、确认保护、追踪失败、四种重启及三种生命周期；缺一失败。付款未形成交易使用隔离库真实表锁与目标事务身份；追踪失败使用精确临时trigger/function并验证清理缺席，不修改生产迁移。
 - 查询报告按真实调用身份关联`queries[].request_id`、HTTP及处理记录，不按响应完成顺序拼接。追踪插入失败且确无本次记录时只报`NOT_RECORDED`，不补造决定。受控`reply_hidden`仅证明提交成功后隐藏答复路径，不等于真实网络断链；应用仅订单读回与外部订单＋同记录核对分别表达。
@@ -287,7 +287,7 @@ python3 -B scripts/ci_checks.py export-reports --report-dir "$root/reports" \
 
 | 状态 | 判定依据 | 当前情况 |
 |------|----------|----------|
-| 设计写清楚 | 操作顺序、检查条件与失败边界已记录并评审 | 已批准设计；0.4给入口、0.5给当前审查修复结论，历史记录保留 |
+| 设计写清楚 | 操作顺序、检查条件与失败边界已记录并评审 | 已批准设计；0.4为历史归档入口、0.5给审查修复结论，历史记录保留 |
 | 命令实际执行成功 | 对应实现存在，有实际命令、退出码及证据 | 三故事宿主正常二进制/真实PG/HTTP/重启及取消、安全导出通过；镜像未验收 |
 | 业务验收通过 | 关键业务断言成立且证据完整，未执行项已披露 | US1/US2/US3本机故事范围接受；历史证据限制保留，完整MVP未验收 |
 

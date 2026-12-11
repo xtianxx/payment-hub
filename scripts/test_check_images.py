@@ -345,7 +345,7 @@ class ImageLauncherTestCase(unittest.TestCase):
             "collection_complete": True,
             "faults": [],
             "versions": {
-                "go": "go1.27.4",
+                "go": "go1.27.5",
                 "goos": "linux",
                 "goarch": "amd64",
                 "postgres": "16.15",

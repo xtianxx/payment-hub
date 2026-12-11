@@ -29,12 +29,12 @@ MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
 TOOL_BUILD_INFO = (
-    "/tmp/tool/govulncheck: go1.27.4\n"
+    "/tmp/tool/govulncheck: go1.27.5\n"
     "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
     "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
 )
 
-FIXED_GO_VERSION = "go1.27.4"
+FIXED_GO_VERSION = "go1.27.5"
 FIXED_SCANNER_VERSION = "v1.9.0"
 FIXED_DB = "https://vuln.go.dev"
 
@@ -223,7 +223,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         self.repo = root / "repo"
         self.repo.mkdir()
         (self.repo / "go.mod").write_text(
-            "module example.com/app\n\ngo 1.27.4\n", encoding="utf-8"
+            "module example.com/app\n\ngo 1.27.5\n", encoding="utf-8"
         )
         (self.repo / "go.sum").write_text(
             "example.com/mod v1.0.0 h1:fixture\n", encoding="utf-8"
@@ -369,7 +369,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         )
 
     def test_verify_go_rejects_any_other_1_27_patch(self):
-        for value in ("go1.27.5", "go1.27.2"):
+        for value in ("go1.27.6", "go1.27.4", "go1.27.2"):
             with self.subTest(value=value):
                 runner = FakeRunner(go_version=value)
                 with mock.patch.object(MOD, "_run_bounded", side_effect=runner):
@@ -405,7 +405,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         self.assertEqual(runner.scan_calls(), [])
         report = self.report()
         self.assertIn("expected_go_version", report)
-        self.assertEqual(report["expected_go_version"], "go1.27.4")
+        self.assertEqual(report["expected_go_version"], "go1.27.5")
         self.assertIsNone(report["go_version"])
         self.assertIn("tool_verified", report)
         self.assertFalse(report["tool_verified"])
@@ -424,7 +424,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         mismatch_runner = FakeRunner(
             scan_stdout=pass_stream(),
             tool_build_info=(
-                "/tmp/tool/govulncheck: go1.27.4\n"
+                "/tmp/tool/govulncheck: go1.27.5\n"
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.8.0\th1:fixture\n"
             ),
@@ -581,7 +581,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         runner = FakeRunner(
             scan_stdout=pass_stream(),
             tool_build_info=(
-                "/tmp/tool/govulncheck: go1.27.4\n"
+                "/tmp/tool/govulncheck: go1.27.5\n"
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.8.0\th1:fixture\n"
             ),
@@ -605,13 +605,18 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
             ),
+            "previous-go-version": (
+                "/tmp/tool/govulncheck: go1.27.4\n"
+                "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
+                "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
+            ),
             "fake-go-version": (
-                "/tmp/tool/govulncheck: go1.27.5\n"
+                "/tmp/tool/govulncheck: go1.27.6\n"
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
             ),
             "wrong-path": (
-                "/tmp/other: go1.27.4\n"
+                "/tmp/other: go1.27.5\n"
                 "\tpath\tgolang.org/x/vuln/cmd/govulncheck\n"
                 "\tmod\tgolang.org/x/vuln\tv1.9.0\th1:fixture\n"
             ),
@@ -869,7 +874,7 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
 
         def mutate_module():
             (self.repo / "go.mod").write_text(
-                "module example.com/app\n\ngo 1.27.4\n\nrequire example.com/x v1.0.0\n",
+                "module example.com/app\n\ngo 1.27.5\n\nrequire example.com/x v1.0.0\n",
                 encoding="utf-8",
             )
 
@@ -951,13 +956,13 @@ class CheckVulnerabilitiesMockTests(unittest.TestCase):
         fake_go.write_text(
             "#!/bin/sh\n"
             'if [ "$1" = "version" ] && [ "$2" = "-m" ]; then\n'
-            "  printf '%s: go1.27.4\\n' \"$3\"\n"
+            "  printf '%s: go1.27.5\\n' \"$3\"\n"
             "  printf '\\tpath\\tgolang.org/x/vuln/cmd/govulncheck\\n"
             "\\tmod\\tgolang.org/x/vuln\\tv1.9.0\\th1:fixture\\n'\n"
             "  exit 0\n"
             "fi\n"
             'if [ "$1" = "version" ]; then\n'
-            "  echo 'go version go1.27.4 linux/amd64'\n"
+            "  echo 'go version go1.27.5 linux/amd64'\n"
             "  exit 0\n"
             "fi\n"
             "exit 1\n",
