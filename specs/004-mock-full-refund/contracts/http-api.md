@@ -1,6 +1,8 @@
 # HTTP Contract: Mock 全额退款
 
-下列为计划阶段契约，新增两个入口，不更改[支付契约](../../001-mock-payment/contracts/http-api.md)或支付结果通知。复用 Bearer API key、`request_id` 和脱敏错误响应。接入方身份只从认证得到。
+**状态**：Mock 全额退款发起和查询已实现。演示与验收入口见[验收指南](../quickstart.md)。
+
+这两个入口不更改[支付契约](../../001-mock-payment/contracts/http-api.md)或支付结果通知。复用 Bearer API key、`request_id` 和脱敏错误响应。接入方身份只从认证得到。
 
 ## 入口和数据
 

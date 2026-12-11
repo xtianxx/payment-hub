@@ -5,7 +5,7 @@ Payment Hub 是一个 Go 聚合支付后端。当前用 **Mock 渠道**演示 CN
 | 想看什么 | 入口 |
 |---|---|
 | 从启动到第一笔退款 | [Mock 支付与全额退款演示](docs/mock-refund-demo-guide.md) |
-| 业务规则和 HTTP 接口 | [Mock 全额退款规格](specs/004-mock-full-refund/spec.md) · [退款 HTTP 契约](specs/004-mock-full-refund/contracts/http-api.md) |
+| 接口文档 | [API 文档入口：支付、退款、结果通知与运维](docs/api/README.md) |
 | 测试证据和本地开发 | [退款验证指南](specs/004-mock-full-refund/quickstart.md) · [开发指南](docs/development.md) |
 
 ## 本地跑通：支付 → 退款 → 查询
